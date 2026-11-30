@@ -37,14 +37,18 @@ const RESUME_GRACE: Duration = Duration::from_secs(15);
 /// before it is relaunched, mirroring the old watchdog's respawn backoff.
 const RESPAWN_BACKOFF: Duration = Duration::from_secs(2);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long the sleep delay is held after the quiet look is requested. The RAM stays
-/// powered in suspend and keeps its last frame: releasing the delay as soon as QLC+ accepted
-/// the request left the sticks showing the pre-sleep cue through the night (found
-/// 2026-11-29). OpenRGB writes to the devices on its own thread after accepting a frame and
-/// nothing reports when that finishes, so this is a fixed margin; `settle_quiet` logs when
-/// the dark frame reached OpenRGB, so the margin can be sized from data. logind allows a
-/// delay inhibitor 5 s here (InhibitDelayMaxUSec).
-const QUIET_SETTLE: Duration = Duration::from_secs(2);
+/// The sleep delay is held after the quiet look is requested until the output reports an
+/// all-dark frame written, then `DARK_MARGIN` more, never past `QUIET_CAP` from the sleep
+/// signal. The RAM stays powered in suspend and keeps its last frame (found 2026-11-29):
+/// releasing the delay as soon as QLC+ accepted the request left the sticks on the
+/// pre-sleep cue, and a fixed 2 s hold left them on a dimmed cue, because QLC+ fades the
+/// stopped cue out over its own authored fade-out (2.5 s for Ice Drift). Waiting for the
+/// confirmed dark frame follows whatever fade the showing look has.
+/// logind allows a delay inhibitor 5 s here (InhibitDelayMaxUSec).
+const QUIET_CAP: Duration = Duration::from_millis(4500);
+/// OpenRGB writes to the devices on its own thread after accepting a frame, and nothing
+/// reports when that finishes.
+const DARK_MARGIN: Duration = Duration::from_millis(500);
 const QUIET_POLL: Duration = Duration::from_millis(50);
 
 // ---------------------------------------------------------------- config/watchdog.toml
@@ -395,6 +399,7 @@ async fn health_loop(state: Arc<Mutex<SharedState>>, block: Arc<Mutex<JobBlock>>
 }
 
 async fn prepare_sleep(state: &Mutex<SharedState>, delay: &Mutex<Inhibitor>) {
+    let signalled = tokio::time::Instant::now();
     state.lock().await.suspended = true;
     // Hold the controller's own reconcile loop first: it ticks independently, roughly
     // once a second, and would otherwise see the quiet call below as a mismatch
@@ -409,7 +414,7 @@ async fn prepare_sleep(state: &Mutex<SharedState>, delay: &Mutex<Inhibitor>) {
         Ok(()) => eprintln!("monolithd watchdog: quiet applied before sleep"),
         Err(error) => apply_controller_fault(state, &format!("pre-sleep handoff failed: {error}")).await,
     }
-    settle_quiet(requested).await;
+    settle_quiet(signalled + QUIET_CAP, requested).await;
     delay.lock().await.release().await;
     write_heartbeat(&*state.lock().await);
 }
@@ -419,13 +424,17 @@ fn describe_quiet_settle(dark_since: Option<u64>, requested: u64, output_state: 
     match dark_since {
         Some(at) if at >= requested => format!("the dark frame reached OpenRGB {} ms after the quiet request", at - requested),
         Some(_) => "the lights were already dark before the quiet request".to_owned(),
-        None => format!("no dark frame reached OpenRGB within {} ms of the quiet request (output {output_state}); sleeping anyway", QUIET_SETTLE.as_millis()),
+        None => format!("no dark frame reached OpenRGB before the {} ms cap (output {output_state}); sleeping anyway", QUIET_CAP.as_millis()),
     }
 }
 
-/// Hold for `QUIET_SETTLE` after the quiet request, logging when the output went dark.
-async fn settle_quiet(requested: u64) {
-    let deadline = tokio::time::Instant::now() + QUIET_SETTLE;
+/// When to release the sleep delay: `DARK_MARGIN` after dark was seen, or the cap.
+fn release_at(dark_seen: Option<tokio::time::Instant>, deadline: tokio::time::Instant) -> tokio::time::Instant {
+    dark_seen.map_or(deadline, |seen| (seen + DARK_MARGIN).min(deadline))
+}
+
+/// Hold until the output went dark plus `DARK_MARGIN`, or until `deadline`, logging which.
+async fn settle_quiet(deadline: tokio::time::Instant, requested: u64) {
     let (mut dark_since, mut output_state) = (None, "unreadable".to_owned());
     while tokio::time::Instant::now() < deadline {
         if let Ok(Ok(status)) = tokio::time::timeout_at(deadline, gateway::call(&json!({ "op": "status" }))).await {
@@ -437,8 +446,13 @@ async fn settle_quiet(requested: u64) {
         }
         tokio::time::sleep(QUIET_POLL).await;
     }
-    eprintln!("monolithd watchdog: {}; holding sleep for {} ms after the request", describe_quiet_settle(dark_since, requested, &output_state), QUIET_SETTLE.as_millis());
-    tokio::time::sleep_until(deadline).await;
+    let release = release_at(dark_since.map(|_| tokio::time::Instant::now()), deadline);
+    eprintln!(
+        "monolithd watchdog: {}; releasing sleep in {} ms",
+        describe_quiet_settle(dark_since, requested, &output_state),
+        release.saturating_duration_since(tokio::time::Instant::now()).as_millis()
+    );
+    tokio::time::sleep_until(release).await;
 }
 
 /// `suspended` stays true for this whole function, not just until the inhibitor is
@@ -603,8 +617,17 @@ mod tests {
     fn describes_when_the_quiet_look_went_dark() {
         assert_eq!(describe_quiet_settle(Some(1_250), 1_000, "ok"), "the dark frame reached OpenRGB 250 ms after the quiet request");
         assert_eq!(describe_quiet_settle(Some(900), 1_000, "ok"), "the lights were already dark before the quiet request");
-        assert!(describe_quiet_settle(None, 1_000, "recovering").starts_with("no dark frame reached OpenRGB within 2000 ms"));
-        assert!(QUIET_SETTLE < Duration::from_secs(5), "logind cuts a delay inhibitor off at 5 s");
+        assert!(describe_quiet_settle(None, 1_000, "recovering").starts_with("no dark frame reached OpenRGB before the 4500 ms cap"));
+        assert!(QUIET_CAP < Duration::from_secs(5), "logind cuts a delay inhibitor off at 5 s");
+    }
+
+    #[test]
+    fn sleep_waits_for_dark_plus_a_margin_but_never_past_the_cap() {
+        let start = tokio::time::Instant::now();
+        let deadline = start + QUIET_CAP;
+        assert_eq!(release_at(Some(start + Duration::from_millis(2600)), deadline), start + Duration::from_millis(3100), "a 2.5 s fade-out");
+        assert_eq!(release_at(Some(start + Duration::from_millis(4300)), deadline), deadline, "the margin is cut at the cap");
+        assert_eq!(release_at(None, deadline), deadline, "never dark: hold to the cap");
     }
 
     #[test]
