@@ -962,7 +962,10 @@ mod tests {
 
     #[test]
     fn the_shipped_sleep_config_is_valid() {
+        // The period and cue are the owner's to re-author (one hour since 2026-11-29); only
+        // validity is asserted.
         let config = load_config().unwrap();
-        assert_eq!((config.version, config.quiet_minutes, config.cue_minutes), (1, 120, 5));
+        assert_eq!(config.version, 1);
+        assert!(0 < config.cue_minutes && config.cue_minutes < config.quiet_minutes);
     }
 }

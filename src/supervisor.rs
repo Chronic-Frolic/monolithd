@@ -18,7 +18,7 @@
 //! watchdog can tell "output recovering" from "stack failed".
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::time::{timeout, Instant};
 
@@ -34,6 +34,8 @@ pub trait Output {
     type Frame: Clone;
     type Context;
     fn apply(&self, frame: &Self::Frame, context: &Self::Context) -> impl Future<Output = Result<(), String>>;
+    /// Whether this frame turns off every LED the output drives.
+    fn is_dark(&self, frame: &Self::Frame) -> bool;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,10 +69,19 @@ pub struct OutputReport {
     pub reconnects: u32,
     /// The most recent write or reconnect error, kept after recovery for diagnosis.
     pub last_error: Option<String>,
+    /// Wall time (ms since the epoch) of the first all-dark frame written after a lit one;
+    /// `None` while the last frame written was lit. The watchdog reads it to measure how long
+    /// the pre-sleep quiet look takes to reach OpenRGB.
+    pub dark_since_unix_ms: Option<u64>,
 }
 
 pub fn channel() -> (watch::Sender<OutputReport>, watch::Receiver<OutputReport>) {
-    watch::channel(OutputReport { state: OutputState::Starting, failures_in_a_row: 0, reconnects: 0, last_error: None })
+    watch::channel(OutputReport { state: OutputState::Starting, failures_in_a_row: 0, reconnects: 0, last_error: None, dark_since_unix_ms: None })
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 pub struct Supervisor<O: Output, C> {
@@ -82,6 +93,7 @@ pub struct Supervisor<O: Output, C> {
     failures: u32,
     reconnects: u32,
     last_error: Option<String>,
+    dark_since_unix_ms: Option<u64>,
     state: OutputState,
     last_reconnect: Option<Instant>,
     apply_timeout: Duration,
@@ -105,6 +117,7 @@ where
             failures: 0,
             reconnects: 0,
             last_error: None,
+            dark_since_unix_ms: None,
             state: OutputState::Ok,
             last_reconnect: None,
             apply_timeout: APPLY_TIMEOUT,
@@ -134,7 +147,21 @@ where
             failures_in_a_row: self.failures,
             reconnects: self.reconnects,
             last_error: self.last_error.clone(),
+            dark_since_unix_ms: self.dark_since_unix_ms,
         });
+    }
+
+    /// Track when the output last went dark; publish only on a change.
+    fn note_dark(&mut self, dark: bool) {
+        let since = match (dark, self.dark_since_unix_ms) {
+            (true, None) => Some(unix_ms()),
+            (true, kept) => kept,
+            (false, _) => None,
+        };
+        if since != self.dark_since_unix_ms {
+            self.dark_since_unix_ms = since;
+            self.publish();
+        }
     }
 
     fn note_failure(&mut self, error: String) {
@@ -167,6 +194,7 @@ where
         let Some(frame) = self.pending.clone() else { return Ok(()) };
         let error = match timeout(self.apply_timeout, self.output.apply(&frame, context)).await {
             Ok(Ok(())) => {
+                self.note_dark(self.output.is_dark(&frame));
                 self.pending = None;
                 self.note_success();
                 return Ok(());
@@ -258,6 +286,9 @@ mod tests {
                 Ok(())
             }
         }
+        fn is_dark(&self, frame: &u32) -> bool {
+            *frame == 0
+        }
     }
 
     const APPLY: Duration = Duration::from_millis(40);
@@ -330,6 +361,30 @@ mod tests {
         }
         assert_eq!(applied(&script), vec![1, 2, 3]);
         assert_eq!((report.borrow().state, connects(&script)), (OutputState::Ok, 0));
+    }
+
+    #[tokio::test]
+    async fn reports_when_the_output_went_dark() {
+        let script = Script::default();
+        let (mut supervisor, report) = supervised(&script);
+        assert_eq!(report.borrow().dark_since_unix_ms, None);
+        let before = unix_ms();
+        supervisor.offer(0);
+        supervisor.flush(&()).await.unwrap();
+        let since = report.borrow().dark_since_unix_ms.expect("a dark frame was written");
+        assert!(since >= before);
+        supervisor.offer(0);
+        supervisor.flush(&()).await.unwrap();
+        assert_eq!(report.borrow().dark_since_unix_ms, Some(since), "staying dark keeps the first dark write");
+        supervisor.offer(7);
+        supervisor.flush(&()).await.unwrap();
+        assert_eq!(report.borrow().dark_since_unix_ms, None, "a lit frame clears it");
+
+        // A dark frame that never got written does not count.
+        script.fail.store(true, Ordering::SeqCst);
+        supervisor.offer(0);
+        supervisor.flush(&()).await.unwrap();
+        assert_eq!(report.borrow().dark_since_unix_ms, None);
     }
 
     #[tokio::test]

@@ -925,6 +925,7 @@ impl<Q: Qlc> Gateway<Q> {
             "failures_in_a_row": report.failures_in_a_row,
             "reconnects": report.reconnects,
             "last_error": report.last_error,
+            "dark_since_unix_ms": report.dark_since_unix_ms,
         })
     }
 
@@ -1985,11 +1986,12 @@ mod tests {
             failures_in_a_row: 3,
             reconnects: 1,
             last_error: Some("Operation has timed out".to_owned()),
+            dark_since_unix_ms: Some(1_795_998_337_000),
         });
         let status = gateway.handle(Request::Status).await;
         assert_eq!(
             status["output"],
-            json!({ "state": "recovering", "failures_in_a_row": 3, "reconnects": 1, "last_error": "Operation has timed out" })
+            json!({ "state": "recovering", "failures_in_a_row": 3, "reconnects": 1, "last_error": "Operation has timed out", "dark_since_unix_ms": 1_795_998_337_000u64 })
         );
 
         let without = Gateway::new(None, vec!["no registry".to_owned()], Fake::default()).handle(Request::Status).await;

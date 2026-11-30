@@ -37,6 +37,15 @@ const RESUME_GRACE: Duration = Duration::from_secs(15);
 /// before it is relaunched, mirroring the old watchdog's respawn backoff.
 const RESPAWN_BACKOFF: Duration = Duration::from_secs(2);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the sleep delay is held after the quiet look is requested. The RAM stays
+/// powered in suspend and keeps its last frame: releasing the delay as soon as QLC+ accepted
+/// the request left the sticks showing the pre-sleep cue through the night (found
+/// 2026-11-29). OpenRGB writes to the devices on its own thread after accepting a frame and
+/// nothing reports when that finishes, so this is a fixed margin; `settle_quiet` logs when
+/// the dark frame reached OpenRGB, so the margin can be sized from data. logind allows a
+/// delay inhibitor 5 s here (InhibitDelayMaxUSec).
+const QUIET_SETTLE: Duration = Duration::from_secs(2);
+const QUIET_POLL: Duration = Duration::from_millis(50);
 
 // ---------------------------------------------------------------- config/watchdog.toml
 
@@ -395,12 +404,41 @@ async fn prepare_sleep(state: &Mutex<SharedState>, delay: &Mutex<Inhibitor>) {
     if let Err(error) = controller::call(&json!({ "op": "pause" })).await {
         eprintln!("monolithd watchdog: could not pause the controller before sleep: {error}");
     }
+    let requested = crate::supervisor::unix_ms();
     match preempt_all_zones("quiet").await {
         Ok(()) => eprintln!("monolithd watchdog: quiet applied before sleep"),
         Err(error) => apply_controller_fault(state, &format!("pre-sleep handoff failed: {error}")).await,
     }
+    settle_quiet(requested).await;
     delay.lock().await.release().await;
     write_heartbeat(&*state.lock().await);
+}
+
+/// How the output's dark report compares with the quiet request, for the journal.
+fn describe_quiet_settle(dark_since: Option<u64>, requested: u64, output_state: &str) -> String {
+    match dark_since {
+        Some(at) if at >= requested => format!("the dark frame reached OpenRGB {} ms after the quiet request", at - requested),
+        Some(_) => "the lights were already dark before the quiet request".to_owned(),
+        None => format!("no dark frame reached OpenRGB within {} ms of the quiet request (output {output_state}); sleeping anyway", QUIET_SETTLE.as_millis()),
+    }
+}
+
+/// Hold for `QUIET_SETTLE` after the quiet request, logging when the output went dark.
+async fn settle_quiet(requested: u64) {
+    let deadline = tokio::time::Instant::now() + QUIET_SETTLE;
+    let (mut dark_since, mut output_state) = (None, "unreadable".to_owned());
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(status)) = tokio::time::timeout_at(deadline, gateway::call(&json!({ "op": "status" }))).await {
+            output_state = status["output"]["state"].as_str().unwrap_or("unreadable").to_owned();
+            dark_since = status["output"]["dark_since_unix_ms"].as_u64();
+            if dark_since.is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(QUIET_POLL).await;
+    }
+    eprintln!("monolithd watchdog: {}; holding sleep for {} ms after the request", describe_quiet_settle(dark_since, requested, &output_state), QUIET_SETTLE.as_millis());
+    tokio::time::sleep_until(deadline).await;
 }
 
 /// `suspended` stays true for this whole function, not just until the inhibitor is
@@ -560,6 +598,14 @@ pub async fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describes_when_the_quiet_look_went_dark() {
+        assert_eq!(describe_quiet_settle(Some(1_250), 1_000, "ok"), "the dark frame reached OpenRGB 250 ms after the quiet request");
+        assert_eq!(describe_quiet_settle(Some(900), 1_000, "ok"), "the lights were already dark before the quiet request");
+        assert!(describe_quiet_settle(None, 1_000, "recovering").starts_with("no dark frame reached OpenRGB within 2000 ms"));
+        assert!(QUIET_SETTLE < Duration::from_secs(5), "logind cuts a delay inhibitor off at 5 s");
+    }
 
     #[test]
     fn parses_the_sleep_signal_and_ignores_everything_else() {

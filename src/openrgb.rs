@@ -135,6 +135,12 @@ impl crate::supervisor::Output for QlcOutput {
     fn apply(&self, frame: &QlcFrame, calibration: &Calibration) -> impl std::future::Future<Output = Result<(), String>> {
         QlcOutput::apply(self, frame, calibration)
     }
+
+    /// Every slot `apply` reads is zero: the RAM universes and the board universe.
+    fn is_dark(&self, frame: &QlcFrame) -> bool {
+        let ram = (1..=self.layout.qlc_e131.ram_controller_ids.len()).map(|universe| universe as u16);
+        ram.chain([self.layout.qlc_e131.board_universe]).all(|universe| frame.universe(universe).is_ok_and(|slots| slots.iter().all(|slot| *slot == 0)))
+    }
 }
 
 async fn direct_mode(resolved: &Resolved<'_>) -> Result<(), String> {

@@ -60,7 +60,7 @@ The sleep policy counts two more momentary activities, each restarting the quiet
 
 Each source reads active for five minutes after its latest event, so the journal shows
 `ssh: active (login from …)` / `agents: active (working)` and `idle` once per burst. One tool
-call longer than the quiet period (two hours) is not covered: hold a block around it,
+call longer than the quiet period (one hour since 2026-11-29) is not covered: hold a block around it,
 `systemd-inhibit --what=sleep --mode=block --who=agent --why="<task>" <command>`.
 
 ## OpenRGB SDK baseline
