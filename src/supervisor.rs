@@ -33,7 +33,7 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
 pub trait Output {
     type Frame: Clone;
     type Context;
-    fn apply(&self, frame: &Self::Frame, context: &Self::Context) -> impl Future<Output = Result<(), String>>;
+    fn apply(&mut self, frame: &Self::Frame, context: &Self::Context) -> impl Future<Output = Result<(), String>>;
     /// Whether this frame turns off every LED the output drives.
     fn is_dark(&self, frame: &Self::Frame) -> bool;
 }
@@ -272,7 +272,7 @@ mod tests {
     impl Output for Fake {
         type Frame = u32;
         type Context = ();
-        fn apply(&self, frame: &u32, _: &()) -> impl Future<Output = Result<(), String>> {
+        fn apply(&mut self, frame: &u32, _: &()) -> impl Future<Output = Result<(), String>> {
             let script = self.script.clone();
             let frame = *frame;
             async move {

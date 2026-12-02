@@ -7,8 +7,48 @@
 use crate::config::{self, Calibration, Gain, Layout, Zone};
 use crate::e131::QlcFrame;
 use crate::openrgb_sdk::{Client, Color, Controller};
+use std::time::{Duration, Instant};
 
 const SDK_ADDRESS: &str = "127.0.0.1:6742";
+
+/// A device (a RAM stick, the eye, the strip) is written when its colours change. Until
+/// 2026-12-02 every frame rewrote every device, 30 times a second, which kept the RAM's SMBus
+/// about 92 % busy under a look that never moved. OpenRGB writes on its own threads and
+/// reports nothing back, so a write that arrived while a device thread was busy cannot be
+/// told from one that was shown: unchanged colours are sent again `CONFIRMS` times,
+/// `CONFIRM_AFTER` apart, and after that once every `REFRESH`.
+/// `CONFIRM_AFTER` is longer than a RAM step (see `e131`), so no confirmation lands between
+/// two steps of a running fade.
+pub(crate) const CONFIRM_AFTER: Duration = Duration::from_millis(100);
+const CONFIRMS: u8 = 2;
+const REFRESH: Duration = Duration::from_secs(1);
+
+/// What a device was last sent.
+#[derive(Debug, Clone)]
+struct Sent {
+    colors: Vec<Color>,
+    at: Instant,
+    confirms_left: u8,
+}
+
+/// Whether a device needs `colors` written now.
+fn due(sent: Option<&Sent>, colors: &[Color], now: Instant) -> bool {
+    let Some(sent) = sent else { return true };
+    if sent.colors != colors {
+        return true;
+    }
+    let age = now.saturating_duration_since(sent.at);
+    age >= REFRESH || (sent.confirms_left > 0 && age >= CONFIRM_AFTER)
+}
+
+/// The record of a device after `colors` were written to it at `now`.
+fn written(sent: Option<Sent>, colors: Vec<Color>, now: Instant) -> Sent {
+    let confirms_left = match &sent {
+        Some(sent) if sent.colors == colors => sent.confirms_left.saturating_sub(1),
+        _ => CONFIRMS,
+    };
+    Sent { colors, at: now, confirms_left }
+}
 
 struct Resolved<'a> {
     ram: Vec<&'a Controller>,
@@ -79,6 +119,9 @@ fn dmx_colors(slots: &[u8], gain: Gain) -> Result<Vec<Color>, String> {
 pub struct QlcOutput {
     layout: Layout,
     controllers: Vec<Controller>,
+    /// What each device was last sent: the RAM sticks in universe order, then the eye, then
+    /// the strip. Empty on a new connection, so a reconnect writes everything.
+    sent: Vec<Option<Sent>>,
 }
 
 impl QlcOutput {
@@ -96,10 +139,13 @@ impl QlcOutput {
             }
         }
         direct_mode(&resolved).await?;
-        Ok(Self { layout, controllers })
+        let sent = vec![None; layout.qlc_e131.ram_controller_ids.len() + 2];
+        Ok(Self { layout, controllers, sent })
     }
 
-    pub async fn apply(&self, frame: &QlcFrame, calibration: &Calibration) -> Result<(), String> {
+    pub async fn apply(&mut self, frame: &QlcFrame, calibration: &Calibration) -> Result<(), String> {
+        let now = Instant::now();
+        let (eye_slot, strip_slot) = (self.sent.len() - 2, self.sent.len() - 1);
         let resolved = resolve(&self.layout, &self.controllers)?;
         for (offset, controller_id) in self.layout.qlc_e131.ram_controller_ids.iter().copied().enumerate() {
             let controller = resolved.ram.iter().copied().find(|controller| controller.id() == controller_id)
@@ -108,7 +154,10 @@ impl QlcOutput {
             if colors.len() != controller.num_leds() {
                 return Err(format!("QLC universe {} has {} RGB pixels; RAM SDK ID {controller_id} has {} LEDs", offset + 1, colors.len(), controller.num_leds()));
             }
-            controller.set_leds(&colors).await?;
+            if due(self.sent[offset].as_ref(), &colors, now) {
+                controller.set_leds(&colors).await?;
+                self.sent[offset] = Some(written(self.sent[offset].take(), colors, now));
+            }
         }
 
         let board_slots = frame.universe(self.layout.qlc_e131.board_universe)?;
@@ -117,14 +166,21 @@ impl QlcOutput {
         if eye_led_count != eye_colors.len() {
             return Err(format!("ROG eye has {eye_led_count} logical LEDs; QLC board prefix has {}", eye_colors.len()));
         }
-        board.set_zone_leds(eye_zone, &eye_colors).await?;
+        if due(self.sent[eye_slot].as_ref(), &eye_colors, now) {
+            board.set_zone_leds(eye_zone, &eye_colors).await?;
+            self.sent[eye_slot] = Some(written(self.sent[eye_slot].take(), eye_colors, now));
+        }
 
         let strip_colors = dmx_colors(&board_slots[15..], calibration.gain("strip"))?;
         let (strip_board, strip_zone, strip_led_count) = resolved.strip;
         if strip_colors.len() != strip_led_count {
             return Err(format!("strip has {strip_led_count} LEDs; QLC board payload has {}", strip_colors.len()));
         }
-        strip_board.set_zone_leds(strip_zone, &strip_colors).await
+        if due(self.sent[strip_slot].as_ref(), &strip_colors, now) {
+            strip_board.set_zone_leds(strip_zone, &strip_colors).await?;
+            self.sent[strip_slot] = Some(written(self.sent[strip_slot].take(), strip_colors, now));
+        }
+        Ok(())
     }
 }
 
@@ -132,7 +188,7 @@ impl crate::supervisor::Output for QlcOutput {
     type Frame = QlcFrame;
     type Context = Calibration;
 
-    fn apply(&self, frame: &QlcFrame, calibration: &Calibration) -> impl std::future::Future<Output = Result<(), String>> {
+    fn apply(&mut self, frame: &QlcFrame, calibration: &Calibration) -> impl std::future::Future<Output = Result<(), String>> {
         QlcOutput::apply(self, frame, calibration)
     }
 
@@ -224,6 +280,28 @@ async fn loop_until_discovered() -> Result<(Layout, Vec<Controller>), String> {
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    #[test]
+    fn a_device_is_written_on_change_then_confirmed_twice_then_refreshed() {
+        let start = Instant::now();
+        let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
+        let (violet, dark) = (vec![Color::new(50, 0, 255); 8], vec![Color::new(0, 0, 0); 8]);
+        assert!(due(None, &violet, at(0)), "nothing sent on this connection yet");
+        let sent = written(None, violet.clone(), at(0));
+        assert!(due(Some(&sent), &dark, at(1)), "a change is written at once");
+        assert!(!due(Some(&sent), &violet, at(99)));
+        assert!(due(Some(&sent), &violet, at(100)), "first confirmation");
+        let sent = written(Some(sent), violet.clone(), at(100));
+        assert!(!due(Some(&sent), &violet, at(199)));
+        assert!(due(Some(&sent), &violet, at(200)), "second confirmation");
+        let sent = written(Some(sent), violet.clone(), at(200));
+        assert!(!due(Some(&sent), &violet, at(1199)), "confirmed: quiet until the refresh");
+        assert!(due(Some(&sent), &violet, at(1200)), "refresh");
+        let sent = written(Some(sent), violet.clone(), at(1200));
+        assert!(!due(Some(&sent), &violet, at(1400)), "a refresh is not confirmed again");
+        let sent = written(Some(sent), dark.clone(), at(1500));
+        assert!(due(Some(&sent), &dark, at(1600)), "new colours are confirmed afresh");
+    }
 
     #[test]
     fn ram_sticks_display_a_number_eight_leds_at_a_time() {

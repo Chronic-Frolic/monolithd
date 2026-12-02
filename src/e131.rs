@@ -8,7 +8,19 @@ use tokio::time::{interval, MissedTickBehavior};
 
 const UNIVERSE_COUNT: usize = 5;
 const UNIVERSE_SLOTS: [usize; UNIVERSE_COUNT] = [24, 24, 24, 24, 225];
+const BOARD_INDEX: usize = UNIVERSE_COUNT - 1;
 const MAX_HARDWARE_FPS: u64 = 30;
+/// QLC+ sends a frame every 20 ms (its 50 Hz master timer; measured 2026-12-02).
+#[cfg(test)]
+const QLC_FRAME: Duration = Duration::from_millis(20);
+/// The RAM takes a step on every third QLC+ frame. The four sticks share one SMBus, on which
+/// OpenRGB needs about 51 ms to write all of them (measured 2026-12-01: 64 transfers of
+/// 0.8 ms). Sent 30 frames a second, it showed only the newest whenever the bus came free:
+/// about 18.5 uneven steps a second, a visible stutter in slow fades. Every third frame is a
+/// 60 ms step that the bus finishes in time, and each step covers the same slice of a fade.
+const RAM_STEP_QLC_FRAMES: u32 = 3;
+/// Output ticks without a QLC+ frame after which the RAM stops waiting for its next step.
+const QUIET_TICKS: u32 = 2;
 /// How long to keep trying to reach OpenRGB and verify the Monolith controllers.
 const OUTPUT_CONNECT_WINDOW: Duration = Duration::from_secs(30);
 /// One attempt is bounded: a stalled OpenRGB can leave a connection hanging.
@@ -23,6 +35,63 @@ impl QlcFrame {
     pub fn universe(&self, universe: u16) -> Result<&[u8], String> {
         let index = universe_index(universe)?;
         Ok(&self.universes[index])
+    }
+
+    fn ram(&self) -> &[Vec<u8>] {
+        &self.universes[..BOARD_INDEX]
+    }
+}
+
+/// Decides what the hardware is asked to show. The board (eye and strip, on USB) follows the
+/// newest QLC+ frame on every output tick. The RAM follows it only on every
+/// `RAM_STEP_QLC_FRAMES`th frame, and is written the moment that frame arrives, so its
+/// steps are locked to QLC+'s own clock rather than to the output tick.
+#[derive(Debug, Default)]
+struct Pacer {
+    newest: Option<QlcFrame>,
+    /// What the hardware was last asked to show: the RAM of the last step, the board of the last tick.
+    shown: Option<QlcFrame>,
+    frames_since_ram_step: u32,
+    frames_since_tick: u32,
+    quiet_ticks: u32,
+}
+
+impl Pacer {
+    /// A complete QLC+ frame arrived. Returns the frame to write at once when the RAM steps to new colours.
+    fn frame(&mut self, frame: QlcFrame) -> Option<QlcFrame> {
+        self.frames_since_tick += 1;
+        self.frames_since_ram_step += 1;
+        let stepped = if let Some(shown) = &mut self.shown {
+            if self.frames_since_ram_step >= RAM_STEP_QLC_FRAMES {
+                self.frames_since_ram_step = 0;
+                let changed = shown.ram() != frame.ram();
+                shown.universes[..BOARD_INDEX].clone_from_slice(frame.ram());
+                changed
+            } else {
+                false
+            }
+        } else {
+            self.frames_since_ram_step = 0;
+            self.shown = Some(frame.clone());
+            true
+        };
+        self.newest = Some(frame);
+        if stepped { self.shown.clone() } else { None }
+    }
+
+    /// An output tick: the board follows the newest frame. Returns the frame to write, the
+    /// same one again when nothing changed (the output decides which devices need a write).
+    fn tick(&mut self) -> Option<QlcFrame> {
+        let (newest, shown) = (self.newest.as_ref()?, self.shown.as_mut()?);
+        self.quiet_ticks = if self.frames_since_tick == 0 { self.quiet_ticks + 1 } else { 0 };
+        self.frames_since_tick = 0;
+        if self.quiet_ticks >= QUIET_TICKS {
+            // QLC+ went silent between RAM steps: don't leave the RAM a frame or two behind.
+            shown.clone_from(newest);
+        } else {
+            shown.universes[BOARD_INDEX].clone_from(&newest.universes[BOARD_INDEX]);
+        }
+        Some(shown.clone())
     }
 }
 
@@ -68,11 +137,10 @@ fn layout_path() -> PathBuf {
     crate::paths::config_dir().join("scene-layout.toml")
 }
 
-fn accept_data(assembler: &mut FrameAssembler, latest: &mut Option<QlcFrame>, universe: u16, slots: &[u8]) -> Result<(), String> {
-    if let Some(frame) = assembler.ingest(universe, slots)? {
-        *latest = Some(frame);
-    }
-    Ok(())
+/// Take in one universe. Returns the frame to write at once, when it completed a QLC+ frame
+/// on which the RAM steps.
+fn accept_data(assembler: &mut FrameAssembler, pacer: &mut Pacer, universe: u16, slots: &[u8]) -> Result<Option<QlcFrame>, String> {
+    Ok(assembler.ingest(universe, slots)?.and_then(|frame| pacer.frame(frame)))
 }
 
 /// Connect to OpenRGB and verify the Monolith controllers, retrying for up to 30 s.
@@ -149,7 +217,7 @@ pub async fn run() -> Result<(), String> {
     let mut recalibrate = interval(Duration::from_millis(500));
     recalibrate.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut assembler = FrameAssembler::new();
-    let mut latest = None;
+    let mut pacer = Pacer::default();
     let mut flush = interval(Duration::from_millis(1_000 / MAX_HARDWARE_FPS));
     flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
     eprintln!("monolithd E1.31 receiver: listening on {listener} for QLC universes 1-5");
@@ -159,10 +227,18 @@ pub async fn run() -> Result<(), String> {
             event = receiver.next_event() => {
                 let event = event.ok_or_else(|| "E1.31 receiver stopped unexpectedly".to_owned())?;
                 match event {
-                    ReceiverEvent::MergedData(data) => accept_data(&mut assembler, &mut latest, data.universe.get(), data.levels())?,
+                    ReceiverEvent::MergedData(data) => {
+                        if let Some(frame) = accept_data(&mut assembler, &mut pacer, data.universe.get(), data.levels())? {
+                            output.offer(frame);
+                            output.flush(calibration.current()).await?;
+                        }
+                    }
                     ReceiverEvent::SyncMergedData(data) => {
                         for data in data {
-                            accept_data(&mut assembler, &mut latest, data.universe.get(), data.levels())?;
+                            if let Some(frame) = accept_data(&mut assembler, &mut pacer, data.universe.get(), data.levels())? {
+                                output.offer(frame);
+                                output.flush(calibration.current()).await?;
+                            }
                         }
                     }
                     _ => {}
@@ -174,7 +250,7 @@ pub async fn run() -> Result<(), String> {
                 }
             }
             _ = flush.tick() => {
-                if let Some(frame) = latest.take() {
+                if let Some(frame) = pacer.tick() {
                     output.offer(frame);
                 }
                 output.flush(calibration.current()).await?;
@@ -202,6 +278,38 @@ mod tests {
         assert_eq!(frame.universe(1).unwrap(), vec![1; 24]);
         assert_eq!(frame.universe(5).unwrap(), vec![5; 225]);
         assert_eq!(assembler.ingest(1, &slots(1, 9)).unwrap(), None);
+    }
+
+    fn frame(ram: u8, board: u8) -> QlcFrame {
+        QlcFrame { universes: std::array::from_fn(|index| vec![if index == BOARD_INDEX { board } else { ram }; UNIVERSE_SLOTS[index]]) }
+    }
+
+    #[test]
+    fn the_ram_steps_on_every_third_qlc_frame_and_the_board_on_every_tick() {
+        let mut pacer = Pacer::default();
+        assert_eq!(pacer.tick(), None, "nothing to show yet");
+        assert_eq!(pacer.frame(frame(1, 1)), Some(frame(1, 1)), "the first frame is shown at once");
+        assert_eq!(pacer.frame(frame(2, 2)), None);
+        assert_eq!(pacer.tick(), Some(frame(1, 2)), "the board follows; the RAM waits for its step");
+        assert_eq!(pacer.frame(frame(3, 3)), None);
+        assert_eq!(pacer.frame(frame(4, 4)), Some(frame(4, 2)), "third frame since the last step: the RAM steps, the board stays as last ticked");
+        assert_eq!(pacer.tick(), Some(frame(4, 4)));
+        assert_eq!(pacer.frame(frame(4, 5)), None);
+        assert_eq!(pacer.frame(frame(4, 6)), None);
+        assert_eq!(pacer.frame(frame(4, 7)), None, "a step onto the same colours needs no write of its own");
+        assert_eq!(pacer.tick(), Some(frame(4, 7)));
+        assert_eq!(pacer.tick(), Some(frame(4, 7)), "an unchanged frame is offered again: the output confirms and refreshes from it");
+        assert!(crate::openrgb::CONFIRM_AFTER > QLC_FRAME * RAM_STEP_QLC_FRAMES, "a confirmation must never land between two steps of a running fade");
+    }
+
+    #[test]
+    fn a_silent_qlc_does_not_leave_the_ram_behind() {
+        let mut pacer = Pacer::default();
+        pacer.frame(frame(1, 1));
+        pacer.frame(frame(2, 2));
+        assert_eq!(pacer.tick(), Some(frame(1, 2)));
+        assert_eq!(pacer.tick(), Some(frame(1, 2)), "one tick without a frame is jitter");
+        assert_eq!(pacer.tick(), Some(frame(2, 2)), "two: QLC+ stopped, so its last frame is shown whole");
     }
 
     #[test]
