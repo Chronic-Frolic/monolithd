@@ -10,10 +10,18 @@
 //! about 20 a second per controller while the lighting stack runs). A reader task drains
 //! all of it so the server never stalls on this client. It hands the answer to a request
 //! to the one caller waiting for it, and an error acknowledgement surfaces on the next
-//! write, since writes do not wait for their acknowledgement.
+//! write unless the writer is waiting for it.
+//!
+//! What an acknowledgement means depends on the packet (read in `NetworkServer.cpp` and
+//! `RGBController.cpp` at `release_1.0`, 2026-12-03). UpdateLEDs only raises a flag for the
+//! controller's device thread, so its acknowledgement comes before anything is written.
+//! UpdateZoneLEDs writes the zone to the hardware on the controller's own request thread
+//! and is acknowledged afterwards: that acknowledgement is when the LEDs changed, and
+//! `Controller::write_zone` hands it to the caller as a `Written`.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -280,6 +288,42 @@ fn parse_description(body: &[u8], protocol: u32) -> Result<Description, String> 
 // ---------------------------------------------------------------- the connection
 
 type Waiting = Option<(u32, u32, oneshot::Sender<Vec<u8>>)>;
+/// Writers waiting for an acknowledgement, oldest first, by controller and packet ID. OpenRGB
+/// answers one controller's requests in the order it received them.
+type Acks = HashMap<(u32, u32), VecDeque<oneshot::Sender<(Instant, u32)>>>;
+
+/// The pending acknowledgement of one zone write.
+#[derive(Debug)]
+pub struct Written {
+    acknowledged: oneshot::Receiver<(Instant, u32)>,
+    what: String,
+}
+
+impl Written {
+    fn outcome(&self, result: Result<(Instant, u32), ()>) -> Result<Instant, String> {
+        match result {
+            Ok((at, 0)) => Ok(at),
+            Ok((_, status)) => Err(format!("OpenRGB refused {}: {}", self.what, status_name(status))),
+            Err(()) => Err(format!("the OpenRGB connection ended before it acknowledged {}", self.what)),
+        }
+    }
+
+    /// When OpenRGB acknowledged the write, if it has; `None` while it is still writing.
+    pub fn poll(&mut self) -> Option<Result<Instant, String>> {
+        match self.acknowledged.try_recv() {
+            Ok(acknowledged) => Some(self.outcome(Ok(acknowledged))),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => Some(self.outcome(Err(()))),
+        }
+    }
+
+    /// Wait for the acknowledgement; resolves to when it arrived.
+    #[allow(dead_code)] // for diagnosis
+    pub async fn done(mut self) -> Result<Instant, String> {
+        let result = (&mut self.acknowledged).await.map_err(|_| ());
+        self.outcome(result)
+    }
+}
 
 #[derive(Default)]
 struct Shared {
@@ -287,6 +331,7 @@ struct Shared {
     waiting: Mutex<Waiting>,
     /// An error acknowledgement not yet reported.
     refused: Mutex<Option<String>>,
+    acks: Mutex<Acks>,
     /// Why the connection ended, once it has.
     closed: Mutex<Option<String>>,
 }
@@ -306,6 +351,23 @@ impl Link {
             return Err(refusal);
         }
         self.writer.lock().await.write_all(&packet(device, id, body)).await.map_err(|error| format!("send to OpenRGB: {error}"))
+    }
+
+    /// Send a packet whose acknowledgement the caller will wait for. Every send of such a
+    /// packet ID must come through here, or acknowledgements would be handed to the wrong writer.
+    async fn send_acknowledged(&self, device: u32, id: u32, body: &[u8], what: String) -> Result<Written, String> {
+        if let Some(reason) = self.shared.closed.lock().unwrap().clone() {
+            return Err(reason);
+        }
+        if let Some(refusal) = self.shared.refused.lock().unwrap().take() {
+            return Err(refusal);
+        }
+        // Queued under the writer lock, so the queue's order is the order on the wire.
+        let mut writer = self.writer.lock().await;
+        let (acknowledge, acknowledged) = oneshot::channel();
+        self.shared.acks.lock().unwrap().entry((device, id)).or_default().push_back(acknowledge);
+        writer.write_all(&packet(device, id, body)).await.map_err(|error| format!("send to OpenRGB: {error}"))?;
+        Ok(Written { acknowledged, what })
     }
 
     async fn request(&self, device: u32, id: u32, body: &[u8]) -> Result<Vec<u8>, String> {
@@ -353,7 +415,9 @@ async fn drain(mut reader: OwnedReadHalf, shared: Arc<Shared>) {
         if id == ACK {
             let mut cursor = Cursor::new(&body);
             if let (Ok(of), Ok(status)) = (cursor.u32(), cursor.u32()) {
-                if status != 0 {
+                let writer = shared.acks.lock().unwrap().get_mut(&(device, of)).and_then(VecDeque::pop_front);
+                let delivered = writer.is_some_and(|writer| writer.send((Instant::now(), status)).is_ok());
+                if status != 0 && !delivered {
                     *shared.refused.lock().unwrap() = Some(format!("OpenRGB refused packet {of} for controller {device}: {}", status_name(status)));
                 }
             }
@@ -368,6 +432,7 @@ async fn drain(mut reader: OwnedReadHalf, shared: Arc<Shared>) {
     };
     *shared.closed.lock().unwrap() = Some(reason);
     shared.waiting.lock().unwrap().take();
+    shared.acks.lock().unwrap().clear();
 }
 
 pub struct Client {
@@ -479,22 +544,55 @@ impl Controller {
         self.set_leds(&vec![color; self.num_leds()]).await
     }
 
+    /// Send a zone's colors without waiting for them to be written.
     pub async fn set_zone_leds(&self, zone: usize, colors: &[Color]) -> Result<(), String> {
+        self.write_zone(zone, colors).await.map(drop)
+    }
+
+    /// Send a zone's colors. The `Written` resolves when OpenRGB has written them to the hardware.
+    pub async fn write_zone(&self, zone: usize, colors: &[Color]) -> Result<Written, String> {
         let count = self.get_zone(zone)?.num_leds();
         if colors.len() != count {
             return Err(format!("zone {zone} of controller {} has {count} LEDs, not {}", self.id, colors.len()));
         }
-        self.link.send(self.id, UPDATE_ZONE_LEDS, &colors_body(Some(zone as u32), colors)).await
+        let what = format!("the write to zone {zone} of controller {}", self.id);
+        self.link.send_acknowledged(self.id, UPDATE_ZONE_LEDS, &colors_body(Some(zone as u32), colors), what).await
+    }
+
+    /// The controller's zones, in order.
+    #[allow(dead_code)] // for diagnosis
+    pub fn zones(&self) -> &[Zone] {
+        &self.description.zones
     }
 }
 
+/// A fake OpenRGB 1.0 for tests: it answers the listing requests from the captured session,
+/// records every packet it receives, and acknowledges each one. While `mute` is set it holds
+/// its acknowledgements back, and sends them ahead of its next reply once `mute` is cleared.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fake {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::net::TcpListener;
 
+    type Received = Arc<Mutex<Vec<(u32, u32, Vec<u8>)>>>;
+
+    pub(crate) struct Fake {
+        pub(crate) address: String,
+        pub(crate) mute: Arc<AtomicBool>,
+        received: Received,
+    }
+
+    impl Fake {
+        /// The zone writes received so far, as (controller, zone).
+        pub(crate) fn zone_writes(&self) -> Vec<(u32, u32)> {
+            let received = self.received.lock().unwrap();
+            received.iter().filter(|(_, id, _)| *id == UPDATE_ZONE_LEDS).map(|(device, _, body)| (*device, u32::from_le_bytes(body[4..8].try_into().unwrap()))).collect()
+        }
+    }
+
     /// The captured OpenRGB 1.0 session: (device ID, packet ID, body).
-    fn fixture() -> Vec<(u32, u32, Vec<u8>)> {
+    pub(crate) fn fixture() -> Vec<(u32, u32, Vec<u8>)> {
         let text = include_str!("../tests/fixtures/openrgb-1.0-controllers.hex");
         text.lines()
             .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
@@ -507,6 +605,49 @@ mod tests {
                 (device, id, body)
             })
             .collect()
+    }
+
+    pub(crate) async fn serve() -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (mute, received) = (Arc::new(AtomicBool::new(false)), Received::default());
+        let fake = Fake { address, mute: mute.clone(), received: received.clone() };
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Without this, Nagle's algorithm holds every acknowledgement after the first back for about 40 ms.
+            stream.set_nodelay(true).unwrap();
+            let (mut reader, mut writer) = stream.into_split();
+            let fixture = fixture();
+            let mut held = Vec::new();
+            while let Ok((device, id, body)) = read_body(&mut reader).await {
+                let mut reply = Vec::new();
+                if let Some((_, _, answer)) = fixture.iter().find(|(d, i, _)| *i == id && (*d == device || id != REQUEST_CONTROLLER_DATA) && matches!(id, 0 | 1 | 40)) {
+                    reply.extend(packet(device, id, answer));
+                }
+                let acknowledgement = packet(device, ACK, &[id.to_le_bytes(), 0u32.to_le_bytes()].concat());
+                if mute.load(Ordering::SeqCst) {
+                    held.extend(acknowledgement);
+                } else {
+                    reply.append(&mut held);
+                    reply.extend(acknowledgement);
+                }
+                received.lock().unwrap().push((device, id, body));
+                if writer.write_all(&reply).await.is_err() {
+                    break;
+                }
+            }
+        });
+        fake
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn fixture() -> Vec<(u32, u32, Vec<u8>)> {
+        fake::fixture()
     }
 
     fn captured(device: u32, id: u32) -> Vec<u8> {
@@ -593,7 +734,8 @@ mod tests {
         assert!(board.get_zone(9).is_err());
         assert!(board.set_zone_leds(0, &[Color::new(1, 2, 3)]).await.is_err(), "the eye has five LEDs");
         board.set_controllable_mode().await.unwrap();
-        board.set_zone_leds(0, &[Color::new(10, 20, 30); 5]).await.unwrap();
+        let written = board.write_zone(0, &[Color::new(10, 20, 30); 5]).await.unwrap();
+        assert!(written.done().await.unwrap() <= Instant::now(), "the acknowledgement reaches the writer waiting for it");
         // The fake refuses UpdateLEDs; the refusal is reported by the next write.
         controllers[0].set_all_leds(Color::new(0, 0, 0)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -628,5 +770,52 @@ mod tests {
         // Any refusal is reported before this request is sent.
         client.link.request(0, REQUEST_PROTOCOL_VERSION, &PROTOCOL.to_le_bytes()).await.unwrap();
         println!("accepted by OpenRGB for {} controllers", controllers.len());
+    }
+
+    /// Live: how long OpenRGB takes to acknowledge a zone write, per zone and for the four RAM
+    /// sticks at once. Writes back the colors just read, so at most a faint flicker shows.
+    /// Run it inside the lighting stack's network namespace:
+    ///   nsenter -t $(systemctl --user show -p MainPID --value monolith-lighting-stack) -U -n \
+    ///     --preserve-credentials target/debug/deps/monolithd-HASH --ignored --nocapture live_zone
+    #[tokio::test]
+    #[ignore]
+    async fn live_zone_writes_are_acknowledged_after_the_hardware_write() {
+        let client = Client::connect("127.0.0.1:6742").await.unwrap();
+        let milliseconds = |times: &[Duration]| times.iter().map(|time| format!("{:.1}", time.as_secs_f64() * 1000.0)).collect::<Vec<_>>().join(" ");
+        let listed = client.controllers().await.unwrap();
+        for position in 0..listed.len() {
+            for zone in 0..listed[position].zones().len() {
+                let count = listed[position].zones()[zone].num_leds();
+                if count == 0 {
+                    continue;
+                }
+                let offset: usize = listed[position].zones()[..zone].iter().map(Zone::num_leds).sum();
+                let mut times = Vec::new();
+                for _ in 0..8 {
+                    let fresh = client.controllers().await.unwrap();
+                    let controller = &fresh[position];
+                    let sent = Instant::now();
+                    let written = controller.write_zone(zone, &controller.colors()[offset..offset + count]).await.unwrap();
+                    times.push(timeout(REPLY_TIMEOUT, written.done()).await.unwrap().unwrap().duration_since(sent));
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                println!("controller {} ({}) zone {zone} ({count} LEDs): acknowledged after {} ms", listed[position].id(), listed[position].name(), milliseconds(&times));
+            }
+        }
+        for _ in 0..8 {
+            let fresh = client.controllers().await.unwrap();
+            let sticks: Vec<&Controller> = fresh.iter().filter(|controller| controller.vendor() == "ENE").collect();
+            let sent = Instant::now();
+            let mut pending = Vec::new();
+            for stick in &sticks {
+                pending.push(stick.write_zone(0, &stick.colors()[..stick.zones()[0].num_leds()]).await.unwrap());
+            }
+            let mut times = Vec::new();
+            for written in pending {
+                times.push(timeout(REPLY_TIMEOUT, written.done()).await.unwrap().unwrap().duration_since(sent));
+            }
+            println!("{} RAM sticks at once: acknowledged after {} ms", sticks.len(), milliseconds(&times));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 }

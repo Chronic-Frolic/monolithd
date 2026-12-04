@@ -33,7 +33,10 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(30);
 pub trait Output {
     type Frame: Clone;
     type Context;
-    fn apply(&mut self, frame: &Self::Frame, context: &Self::Context) -> impl Future<Output = Result<(), String>>;
+    /// Work towards showing `frame`: write what the hardware can take now. `Ok(true)` once the
+    /// hardware shows it; `Ok(false)` while writes are still owed or unacknowledged, and then
+    /// the same frame is applied again on the next flush.
+    fn apply(&mut self, frame: &Self::Frame, context: &Self::Context) -> impl Future<Output = Result<bool, String>>;
     /// Whether this frame turns off every LED the output drives.
     fn is_dark(&self, frame: &Self::Frame) -> bool;
 }
@@ -188,14 +191,21 @@ where
         }
     }
 
-    /// Write the pending frame, if any. Called on every output tick. Returns an
+    /// Work on the pending frame, if any. Called as each frame arrives. Returns an
     /// error only when the output could not be re-established, which ends the receiver.
     pub async fn flush(&mut self, context: &O::Context) -> Result<(), String> {
         let Some(frame) = self.pending.clone() else { return Ok(()) };
         let error = match timeout(self.apply_timeout, self.output.apply(&frame, context)).await {
-            Ok(Ok(())) => {
-                self.note_dark(self.output.is_dark(&frame));
-                self.pending = None;
+            Ok(Ok(shown)) => {
+                // Lit counts from the moment it is asked for, dark only once it is shown.
+                if !self.output.is_dark(&frame) {
+                    self.note_dark(false);
+                } else if shown {
+                    self.note_dark(true);
+                }
+                if shown {
+                    self.pending = None;
+                }
                 self.note_success();
                 return Ok(());
             }
@@ -263,6 +273,7 @@ mod tests {
         connect_fails: Arc<AtomicBool>,
         connects: Arc<AtomicU32>,
         applied: Arc<Mutex<Vec<u32>>>,
+        unsettled: Arc<AtomicBool>,
     }
 
     struct Fake {
@@ -272,7 +283,7 @@ mod tests {
     impl Output for Fake {
         type Frame = u32;
         type Context = ();
-        fn apply(&mut self, frame: &u32, _: &()) -> impl Future<Output = Result<(), String>> {
+        fn apply(&mut self, frame: &u32, _: &()) -> impl Future<Output = Result<bool, String>> {
             let script = self.script.clone();
             let frame = *frame;
             async move {
@@ -283,7 +294,7 @@ mod tests {
                     return Err("boom".to_owned());
                 }
                 script.applied.lock().unwrap().push(frame);
-                Ok(())
+                Ok(!script.unsettled.load(Ordering::SeqCst))
             }
         }
         fn is_dark(&self, frame: &u32) -> bool {
@@ -385,6 +396,29 @@ mod tests {
         supervisor.offer(0);
         supervisor.flush(&()).await.unwrap();
         assert_eq!(report.borrow().dark_since_unix_ms, None);
+    }
+
+    #[tokio::test]
+    async fn a_frame_stays_pending_and_dark_is_not_reported_until_the_output_shows_it() {
+        let script = Script::default();
+        let (mut supervisor, report) = supervised(&script);
+        supervisor.offer(7);
+        supervisor.flush(&()).await.unwrap();
+        script.unsettled.store(true, Ordering::SeqCst);
+        supervisor.offer(0);
+        supervisor.flush(&()).await.unwrap();
+        supervisor.flush(&()).await.unwrap();
+        assert_eq!(applied(&script), vec![7, 0, 0], "a frame not yet shown is applied again on the next flush");
+        assert_eq!(report.borrow().dark_since_unix_ms, None, "sent is not shown");
+        script.unsettled.store(false, Ordering::SeqCst);
+        supervisor.flush(&()).await.unwrap();
+        assert!(report.borrow().dark_since_unix_ms.is_some(), "the dark frame is shown");
+        supervisor.flush(&()).await.unwrap();
+        assert_eq!(applied(&script).len(), 4, "a frame that is shown is not applied again");
+        script.unsettled.store(true, Ordering::SeqCst);
+        supervisor.offer(7);
+        supervisor.flush(&()).await.unwrap();
+        assert_eq!(report.borrow().dark_since_unix_ms, None, "a lit frame ends dark as soon as it is asked for");
     }
 
     #[tokio::test]

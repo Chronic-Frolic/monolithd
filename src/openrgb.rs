@@ -6,48 +6,182 @@
 
 use crate::config::{self, Calibration, Gain, Layout, Zone};
 use crate::e131::QlcFrame;
-use crate::openrgb_sdk::{Client, Color, Controller};
+use crate::openrgb_sdk::{Client, Color, Controller, Written};
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 const SDK_ADDRESS: &str = "127.0.0.1:6742";
 
-/// A device (a RAM stick, the eye, the strip) is written when its colours change. Until
-/// 2026-12-02 every frame rewrote every device, 30 times a second, which kept the RAM's SMBus
-/// about 92 % busy under a look that never moved. OpenRGB writes on its own threads and
-/// reports nothing back, so a write that arrived while a device thread was busy cannot be
-/// told from one that was shown: unchanged colours are sent again `CONFIRMS` times,
-/// `CONFIRM_AFTER` apart, and after that once every `REFRESH`.
-/// `CONFIRM_AFTER` is longer than a RAM step (see `e131`), so no confirmation lands between
-/// two steps of a running fade.
-pub(crate) const CONFIRM_AFTER: Duration = Duration::from_millis(100);
-const CONFIRMS: u8 = 2;
+/// QLC+ sends a frame every 20 ms (its 50 Hz master timer; measured 2026-12-02).
+const QLC_FRAME: Duration = Duration::from_millis(20);
+/// Added to a bus's measured step time before it is rounded up to whole QLC+ frames, so a step
+/// that takes almost exactly a whole number of frames does not flip between two paces.
+const PACE_MARGIN: Duration = Duration::from_millis(4);
+/// How many recent steps a bus's pace is taken from (their median, so one slow step is ignored).
+const PACE_STEPS: usize = 9;
+/// A step may start this much before it is due: frames arrive with a little jitter.
+const FRAME_SLACK: Duration = Duration::from_millis(8);
+/// How long a bus waits for its acknowledgements before it steps again regardless. No sound
+/// step takes this long (the four RAM sticks together take about 51 ms). A late acknowledgement
+/// is logged, not treated as a failed write: OpenRGB is still taking requests.
+const ACK_PATIENCE: Duration = Duration::from_millis(250);
+/// A device whose colours have not changed is still rewritten this often, in case it lost them
+/// without OpenRGB knowing.
 const REFRESH: Duration = Duration::from_secs(1);
+/// The least time between two log lines of one kind from one bus.
+const LOG_SPACING: Duration = Duration::from_secs(60);
+/// The LEDs QLC+ drives in the ROG eye: the first 15 slots of the board universe.
+const EYE_LEDS: usize = 5;
 
-/// What a device was last sent.
-#[derive(Debug, Clone)]
-struct Sent {
-    colors: Vec<Color>,
-    at: Instant,
-    confirms_left: u8,
-}
-
-/// Whether a device needs `colors` written now.
-fn due(sent: Option<&Sent>, colors: &[Color], now: Instant) -> bool {
-    let Some(sent) = sent else { return true };
-    if sent.colors != colors {
-        return true;
+/// Whole QLC+ frames between the steps of a bus whose recent steps took `costs`.
+fn pace_frames(costs: &VecDeque<Duration>) -> u32 {
+    if costs.is_empty() {
+        return 1;
     }
-    let age = now.saturating_duration_since(sent.at);
-    age >= REFRESH || (sent.confirms_left > 0 && age >= CONFIRM_AFTER)
+    let mut sorted: Vec<Duration> = costs.iter().copied().collect();
+    sorted.sort();
+    let median = sorted[sorted.len() / 2];
+    ((median + PACE_MARGIN).as_micros().div_ceil(QLC_FRAME.as_micros()) as u32).max(1)
 }
 
-/// The record of a device after `colors` were written to it at `now`.
-fn written(sent: Option<Sent>, colors: Vec<Color>, now: Instant) -> Sent {
-    let confirms_left = match &sent {
-        Some(sent) if sent.colors == colors => sent.confirms_left.saturating_sub(1),
-        _ => CONFIRMS,
-    };
-    Sent { colors, at: now, confirms_left }
+/// The writes of one step, until OpenRGB has acknowledged them all.
+struct Flight {
+    started: Instant,
+    writes: Vec<Written>,
+    /// When the latest acknowledgement so far arrived.
+    acknowledged: Instant,
+}
+
+enum Landed {
+    Writing,
+    /// Every write is acknowledged; the step took this long.
+    Done(Duration),
+    Unanswered,
+}
+
+impl Flight {
+    fn landed(&mut self, now: Instant, patience: Duration) -> Result<Landed, String> {
+        let mut failure = None;
+        let acknowledged = &mut self.acknowledged;
+        self.writes.retain_mut(|write| match write.poll() {
+            None => true,
+            Some(Ok(at)) => {
+                *acknowledged = (*acknowledged).max(at);
+                false
+            }
+            Some(Err(error)) => {
+                failure = Some(error);
+                false
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if self.writes.is_empty() {
+            return Ok(Landed::Done(self.acknowledged.saturating_duration_since(self.started)));
+        }
+        Ok(if now.saturating_duration_since(self.started) >= patience { Landed::Unanswered } else { Landed::Writing })
+    }
+}
+
+/// Devices that share one path to the hardware and so take turns on it: the four RAM sticks
+/// on their SMBus adapter, the eye and the strip on the board's USB controller.
+///
+/// A bus takes one step at a time. A step writes every device on the bus whose colours
+/// changed, and the next step waits until OpenRGB has acknowledged all of them: it
+/// acknowledges a zone write once the hardware has it (see `openrgb_sdk`). So the bus is
+/// never sent more than it can show, and how long a step took is measured, not assumed
+/// (2026-12-01: the four sticks together take about 51 ms, 16 SMBus transfers of 0.8 ms
+/// each; sent 30 frames a second, OpenRGB showed whichever was newest when the bus came
+/// free, in uneven steps).
+///
+/// Steps start as QLC+ frames arrive, a whole number of frames apart: the median of the
+/// recent step times plus a margin, rounded up. A slow fade then advances by the same amount
+/// on every step, and a bus with less to write (one stick of four) steps faster by itself.
+struct Bus {
+    name: String,
+    /// How long the recent steps took, newest last.
+    costs: VecDeque<Duration>,
+    stepped_at: Option<Instant>,
+    in_flight: Option<Flight>,
+    /// The pace last logged, and when.
+    pace_logged: Option<(u32, Instant)>,
+    /// Steps given up on without all their acknowledgements, and when that was last logged.
+    unanswered: u32,
+    unanswered_logged: Option<Instant>,
+}
+
+impl Bus {
+    fn new(name: String) -> Self {
+        Self { name, costs: VecDeque::new(), stepped_at: None, in_flight: None, pace_logged: None, unanswered: 0, unanswered_logged: None }
+    }
+
+    /// Whether the next step is due.
+    fn may_step(&self, now: Instant) -> bool {
+        self.stepped_at.is_none_or(|at| now.saturating_duration_since(at) + FRAME_SLACK >= QLC_FRAME * pace_frames(&self.costs))
+    }
+
+    fn record(&mut self, cost: Duration, now: Instant) {
+        self.costs.push_back(cost);
+        if self.costs.len() > PACE_STEPS {
+            self.costs.pop_front();
+        }
+        let frames = pace_frames(&self.costs);
+        let changed = self.pace_logged.is_none_or(|(logged, _)| logged != frames);
+        let spaced = self.pace_logged.is_none_or(|(_, at)| now.saturating_duration_since(at) >= LOG_SPACING);
+        if changed && spaced {
+            eprintln!(
+                "monolithd output: {} steps every {frames} QLC+ frame(s), {} ms; its last step took {:.1} ms",
+                self.name,
+                (QLC_FRAME * frames).as_millis(),
+                cost.as_secs_f64() * 1000.0
+            );
+            self.pace_logged = Some((frames, now));
+        }
+    }
+
+    fn note_unanswered(&mut self, now: Instant, patience: Duration) {
+        self.unanswered += 1;
+        if self.unanswered_logged.is_none_or(|at| now.saturating_duration_since(at) >= LOG_SPACING) {
+            eprintln!(
+                "monolithd output: {}: OpenRGB did not acknowledge a step within {} ms ({} since this connection began); carrying on",
+                self.name,
+                patience.as_millis(),
+                self.unanswered
+            );
+            self.unanswered_logged = Some(now);
+        }
+    }
+}
+
+/// One zone of one controller, and where its colours come from in a QLC+ frame.
+struct Device {
+    /// The controller's SDK ID.
+    controller: usize,
+    zone: usize,
+    /// Its bus's place in `QlcOutput::buses`.
+    bus: usize,
+    universe: u16,
+    slots: Range<usize>,
+    /// The calibration zone whose gain applies.
+    gain: &'static str,
+    /// The colours last sent, and when.
+    sent: Option<(Vec<Color>, Instant)>,
+}
+
+impl Device {
+    /// Whether the device needs `colors` written: they differ from what it was sent, or it is
+    /// time to refresh it.
+    fn owes(&self, colors: &[Color], now: Instant) -> bool {
+        self.sent.as_ref().is_none_or(|(sent, at)| sent != colors || now.saturating_duration_since(*at) >= REFRESH)
+    }
+}
+
+/// The part of a controller's location that names its bus: an SMBus device's location ends
+/// in its own address, which the four RAM sticks do not share.
+fn bus_name(location: &str) -> &str {
+    location.split(", address").next().unwrap_or(location)
 }
 
 struct Resolved<'a> {
@@ -117,70 +251,114 @@ fn dmx_colors(slots: &[u8], gain: Gain) -> Result<Vec<Color>, String> {
 }
 
 pub struct QlcOutput {
-    layout: Layout,
     controllers: Vec<Controller>,
-    /// What each device was last sent: the RAM sticks in universe order, then the eye, then
-    /// the strip. Empty on a new connection, so a reconnect writes everything.
-    sent: Vec<Option<Sent>>,
+    /// The RAM sticks in universe order, then the eye, then the strip. Nothing is recorded as
+    /// sent on a new connection, so a reconnect writes everything.
+    devices: Vec<Device>,
+    buses: Vec<Bus>,
+    ack_patience: Duration,
+    board_universe: u16,
+    ram_universes: u16,
 }
 
 impl QlcOutput {
     pub async fn connect() -> Result<Self, String> {
+        Self::connect_to(SDK_ADDRESS).await
+    }
+
+    async fn connect_to(address: &str) -> Result<Self, String> {
         let layout = config::load_layout(&crate::paths::config_dir().join("scene-layout.toml"))?;
-        let client = Client::connect(SDK_ADDRESS).await?;
+        let client = Client::connect(address).await?;
         let controllers = client.controllers().await?;
         eprintln!("monolithd output: OpenRGB SDK protocol {}, {} controllers", client.protocol(), controllers.len());
+        if client.protocol() < 6 {
+            return Err("OpenRGB must speak SDK protocol 6 (OpenRGB 1.0): the output paces itself by its write acknowledgements".to_owned());
+        }
         let resolved = resolve(&layout, &controllers)?;
         if layout.qlc_e131.ram_controller_ids.len() != 4 { return Err("qlc_e131.ram_controller_ids must list four SDK IDs".to_owned()); }
         if layout.qlc_e131.board_universe != 5 { return Err("qlc_e131.board_universe must be 5".to_owned()); }
-        for controller_id in &layout.qlc_e131.ram_controller_ids {
-            if !resolved.ram.iter().any(|controller| controller.id() == *controller_id) {
-                return Err(format!("QLC E1.31 maps missing or non-RAM SDK controller {controller_id}"));
-            }
-        }
         direct_mode(&resolved).await?;
-        let sent = vec![None; layout.qlc_e131.ram_controller_ids.len() + 2];
-        Ok(Self { layout, controllers, sent })
+
+        let board_universe = layout.qlc_e131.board_universe;
+        let mut buses: Vec<Bus> = Vec::new();
+        let mut devices = Vec::new();
+        let mut add = |controller: &Controller, zone: usize, universe: u16, slots: Range<usize>, gain: &'static str| {
+            let name = bus_name(controller.location());
+            let bus = buses.iter().position(|bus| bus.name == name).unwrap_or_else(|| {
+                buses.push(Bus::new(name.to_owned()));
+                buses.len() - 1
+            });
+            devices.push(Device { controller: controller.id(), zone, bus, universe, slots, gain, sent: None });
+        };
+        for (offset, controller_id) in layout.qlc_e131.ram_controller_ids.iter().copied().enumerate() {
+            let controller = resolved.ram.iter().copied().find(|controller| controller.id() == controller_id)
+                .ok_or_else(|| format!("QLC E1.31 maps missing or non-RAM SDK controller {controller_id}"))?;
+            if controller.get_zone(0)?.num_leds() != controller.num_leds() {
+                return Err(format!("RAM SDK ID {controller_id}: its first zone must hold all {} of its LEDs", controller.num_leds()));
+            }
+            add(controller, 0, (offset + 1) as u16, 0..3 * controller.num_leds(), "ram");
+        }
+        let (board, eye_zone, eye_led_count) = resolved.rog_eye;
+        if eye_led_count != EYE_LEDS {
+            return Err(format!("ROG eye has {eye_led_count} logical LEDs; QLC drives {EYE_LEDS}"));
+        }
+        add(board, eye_zone, board_universe, 0..3 * EYE_LEDS, "rog_eye");
+        let (strip_board, strip_zone, strip_led_count) = resolved.strip;
+        add(strip_board, strip_zone, board_universe, 3 * EYE_LEDS..3 * (EYE_LEDS + strip_led_count), "strip");
+        let described: Vec<String> = buses.iter().enumerate().map(|(index, bus)| format!("{} ({} device(s))", bus.name, devices.iter().filter(|device| device.bus == index).count())).collect();
+        eprintln!("monolithd output: buses: {}", described.join("; "));
+
+        let ram_universes = layout.qlc_e131.ram_controller_ids.len() as u16;
+        Ok(Self { controllers, devices, buses, ack_patience: ACK_PATIENCE, board_universe, ram_universes })
     }
 
-    pub async fn apply(&mut self, frame: &QlcFrame, calibration: &Calibration) -> Result<(), String> {
+    /// Work towards showing `frame`: collect acknowledgements and start every step that is
+    /// owed and due. True once every bus shows the frame.
+    pub async fn apply(&mut self, frame: &QlcFrame, calibration: &Calibration) -> Result<bool, String> {
         let now = Instant::now();
-        let (eye_slot, strip_slot) = (self.sent.len() - 2, self.sent.len() - 1);
-        let resolved = resolve(&self.layout, &self.controllers)?;
-        for (offset, controller_id) in self.layout.qlc_e131.ram_controller_ids.iter().copied().enumerate() {
-            let controller = resolved.ram.iter().copied().find(|controller| controller.id() == controller_id)
-                .ok_or_else(|| format!("configured QLC RAM SDK ID {controller_id} is missing"))?;
-            let colors = dmx_colors(frame.universe((offset + 1) as u16)?, calibration.gain("ram"))?;
-            if colors.len() != controller.num_leds() {
-                return Err(format!("QLC universe {} has {} RGB pixels; RAM SDK ID {controller_id} has {} LEDs", offset + 1, colors.len(), controller.num_leds()));
-            }
-            if due(self.sent[offset].as_ref(), &colors, now) {
-                controller.set_leds(&colors).await?;
-                self.sent[offset] = Some(written(self.sent[offset].take(), colors, now));
-            }
+        let mut wanted = Vec::with_capacity(self.devices.len());
+        for device in &self.devices {
+            let universe = frame.universe(device.universe)?;
+            let slots = universe.get(device.slots.clone())
+                .ok_or_else(|| format!("QLC universe {} has {} slots; SDK controller {} zone {} reads {:?}", device.universe, universe.len(), device.controller, device.zone, device.slots))?;
+            wanted.push(dmx_colors(slots, calibration.gain(device.gain))?);
         }
+        let mut shown = true;
+        for bus in 0..self.buses.len() {
+            shown &= self.step(bus, &wanted, now).await?;
+        }
+        Ok(shown)
+    }
 
-        let board_slots = frame.universe(self.layout.qlc_e131.board_universe)?;
-        let eye_colors = dmx_colors(&board_slots[..15], calibration.gain("rog_eye"))?;
-        let (board, eye_zone, eye_led_count) = resolved.rog_eye;
-        if eye_led_count != eye_colors.len() {
-            return Err(format!("ROG eye has {eye_led_count} logical LEDs; QLC board prefix has {}", eye_colors.len()));
+    /// Move one bus along. True when it shows the colours wanted of it.
+    async fn step(&mut self, bus_index: usize, wanted: &[Vec<Color>], now: Instant) -> Result<bool, String> {
+        let bus = &mut self.buses[bus_index];
+        if let Some(flight) = &mut bus.in_flight {
+            match flight.landed(now, self.ack_patience)? {
+                Landed::Writing => return Ok(false),
+                Landed::Done(cost) => bus.record(cost, now),
+                Landed::Unanswered => bus.note_unanswered(now, self.ack_patience),
+            }
+            bus.in_flight = None;
         }
-        if due(self.sent[eye_slot].as_ref(), &eye_colors, now) {
-            board.set_zone_leds(eye_zone, &eye_colors).await?;
-            self.sent[eye_slot] = Some(written(self.sent[eye_slot].take(), eye_colors, now));
+        let owed: Vec<usize> = (0..self.devices.len()).filter(|&index| self.devices[index].bus == bus_index && self.devices[index].owes(&wanted[index], now)).collect();
+        if owed.is_empty() {
+            return Ok(true);
         }
-
-        let strip_colors = dmx_colors(&board_slots[15..], calibration.gain("strip"))?;
-        let (strip_board, strip_zone, strip_led_count) = resolved.strip;
-        if strip_colors.len() != strip_led_count {
-            return Err(format!("strip has {strip_led_count} LEDs; QLC board payload has {}", strip_colors.len()));
+        if !bus.may_step(now) {
+            return Ok(false);
         }
-        if due(self.sent[strip_slot].as_ref(), &strip_colors, now) {
-            strip_board.set_zone_leds(strip_zone, &strip_colors).await?;
-            self.sent[strip_slot] = Some(written(self.sent[strip_slot].take(), strip_colors, now));
+        let mut writes = Vec::with_capacity(owed.len());
+        for index in owed {
+            let device = &mut self.devices[index];
+            let controller = self.controllers.iter().find(|controller| controller.id() == device.controller)
+                .ok_or_else(|| format!("SDK controller {} is missing", device.controller))?;
+            writes.push(controller.write_zone(device.zone, &wanted[index]).await?);
+            device.sent = Some((wanted[index].clone(), now));
         }
-        Ok(())
+        bus.stepped_at = Some(now);
+        bus.in_flight = Some(Flight { started: now, writes, acknowledged: now });
+        Ok(false)
     }
 }
 
@@ -188,14 +366,13 @@ impl crate::supervisor::Output for QlcOutput {
     type Frame = QlcFrame;
     type Context = Calibration;
 
-    fn apply(&mut self, frame: &QlcFrame, calibration: &Calibration) -> impl std::future::Future<Output = Result<(), String>> {
+    fn apply(&mut self, frame: &QlcFrame, calibration: &Calibration) -> impl std::future::Future<Output = Result<bool, String>> {
         QlcOutput::apply(self, frame, calibration)
     }
 
     /// Every slot `apply` reads is zero: the RAM universes and the board universe.
     fn is_dark(&self, frame: &QlcFrame) -> bool {
-        let ram = (1..=self.layout.qlc_e131.ram_controller_ids.len()).map(|universe| universe as u16);
-        ram.chain([self.layout.qlc_e131.board_universe]).all(|universe| frame.universe(universe).is_ok_and(|slots| slots.iter().all(|slot| *slot == 0)))
+        (1..=self.ram_universes).chain([self.board_universe]).all(|universe| frame.universe(universe).is_ok_and(|slots| slots.iter().all(|slot| *slot == 0)))
     }
 }
 
@@ -281,26 +458,94 @@ async fn loop_until_discovered() -> Result<(Layout, Vec<Controller>), String> {
 mod probe_tests {
     use super::*;
 
+    fn costs(milliseconds: &[f64]) -> VecDeque<Duration> {
+        milliseconds.iter().map(|cost| Duration::from_secs_f64(cost / 1000.0)).collect()
+    }
+
     #[test]
-    fn a_device_is_written_on_change_then_confirmed_twice_then_refreshed() {
+    fn a_bus_paces_itself_in_whole_qlc_frames_from_its_recent_step_times() {
+        assert_eq!(pace_frames(&costs(&[])), 1, "nothing measured yet");
+        assert_eq!(pace_frames(&costs(&[51.3; 9])), 3, "the four RAM sticks");
+        assert_eq!(pace_frames(&costs(&[13.9; 9])), 1, "one stick");
+        assert_eq!(pace_frames(&costs(&[25.6; 9])), 2, "two sticks");
+        assert_eq!(pace_frames(&costs(&[38.4; 9])), 3, "three sticks: 40 ms would leave no margin");
+        assert_eq!(pace_frames(&costs(&[17.1; 9])), 2, "the strip alone: 20 ms would leave no margin");
+        assert_eq!(pace_frames(&costs(&[29.9; 9])), 2, "the eye and the strip");
+        assert_eq!(pace_frames(&costs(&[51.0, 52.0, 180.0, 51.5, 50.9, 121.0, 51.2, 51.1, 51.4])), 3, "slow steps now and then do not slow the bus down");
+    }
+
+    #[test]
+    fn a_step_is_due_a_whole_number_of_frames_after_the_last() {
+        let start = Instant::now();
+        let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
+        let mut bus = Bus::new("test".to_owned());
+        assert!(bus.may_step(at(0)), "a new bus steps at once");
+        bus.costs = costs(&[51.3; 9]);
+        bus.stepped_at = Some(at(0));
+        assert!(!bus.may_step(at(20)));
+        assert!(!bus.may_step(at(41)), "the second frame, arriving late");
+        assert!(bus.may_step(at(56)), "the third frame, arriving early");
+        assert!(bus.may_step(at(60)));
+        bus.costs = costs(&[13.9; 9]);
+        assert!(bus.may_step(at(20)), "one stick: every frame");
+    }
+
+    #[test]
+    fn a_device_is_owed_a_write_on_change_and_a_refresh_every_second() {
         let start = Instant::now();
         let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
         let (violet, dark) = (vec![Color::new(50, 0, 255); 8], vec![Color::new(0, 0, 0); 8]);
-        assert!(due(None, &violet, at(0)), "nothing sent on this connection yet");
-        let sent = written(None, violet.clone(), at(0));
-        assert!(due(Some(&sent), &dark, at(1)), "a change is written at once");
-        assert!(!due(Some(&sent), &violet, at(99)));
-        assert!(due(Some(&sent), &violet, at(100)), "first confirmation");
-        let sent = written(Some(sent), violet.clone(), at(100));
-        assert!(!due(Some(&sent), &violet, at(199)));
-        assert!(due(Some(&sent), &violet, at(200)), "second confirmation");
-        let sent = written(Some(sent), violet.clone(), at(200));
-        assert!(!due(Some(&sent), &violet, at(1199)), "confirmed: quiet until the refresh");
-        assert!(due(Some(&sent), &violet, at(1200)), "refresh");
-        let sent = written(Some(sent), violet.clone(), at(1200));
-        assert!(!due(Some(&sent), &violet, at(1400)), "a refresh is not confirmed again");
-        let sent = written(Some(sent), dark.clone(), at(1500));
-        assert!(due(Some(&sent), &dark, at(1600)), "new colours are confirmed afresh");
+        let mut device = Device { controller: 0, zone: 0, bus: 0, universe: 1, slots: 0..24, gain: "ram", sent: None };
+        assert!(device.owes(&violet, at(0)), "nothing sent on this connection yet");
+        device.sent = Some((violet.clone(), at(0)));
+        assert!(device.owes(&dark, at(1)), "a change");
+        assert!(!device.owes(&violet, at(999)));
+        assert!(device.owes(&violet, at(1000)), "the refresh");
+    }
+
+    #[test]
+    fn ram_sticks_share_a_bus_and_the_board_has_its_own() {
+        assert_eq!(bus_name("I2C: SMBus PIIX4 adapter port 0 at 0b00, address 0x70"), bus_name("I2C: SMBus PIIX4 adapter port 0 at 0b00, address 0x73"));
+        assert_eq!(bus_name("HID: /dev/hidraw6"), "HID: /dev/hidraw6");
+    }
+
+    /// Against a fake OpenRGB: what is written, and when a frame counts as shown.
+    #[tokio::test]
+    async fn a_bus_writes_only_changed_devices_and_waits_for_their_acknowledgements() {
+        let fake = crate::openrgb_sdk::fake::serve().await;
+        let mut output = QlcOutput::connect_to(&fake.address).await.unwrap();
+        output.ack_patience = Duration::from_millis(80);
+        let calibration = Calibration::default();
+        let frame = QlcFrame::filled;
+        let pause = || tokio::time::sleep(Duration::from_millis(30));
+
+        assert!(!output.apply(&frame([10; 5]), &calibration).await.unwrap(), "written, not yet acknowledged");
+        pause().await;
+        assert_eq!(fake.zone_writes(), vec![(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (4, 1)], "a new connection writes every device");
+        assert!(output.apply(&frame([10; 5]), &calibration).await.unwrap(), "acknowledged: the frame is shown");
+
+        assert!(!output.apply(&frame([10, 10, 77, 10, 10]), &calibration).await.unwrap());
+        pause().await;
+        assert_eq!(fake.zone_writes()[6..], [(2, 0)], "one stick changed: one write");
+        assert!(output.apply(&frame([10, 10, 77, 10, 10]), &calibration).await.unwrap());
+
+        // OpenRGB falls silent. The RAM's step stays unacknowledged, so its bus holds the next
+        // change back, while the board's bus still takes its own.
+        fake.mute.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!output.apply(&frame([20, 10, 77, 10, 10]), &calibration).await.unwrap());
+        pause().await;
+        assert!(!output.apply(&frame([30, 10, 77, 10, 99]), &calibration).await.unwrap());
+        pause().await;
+        assert_eq!(fake.zone_writes()[7..], [(0, 0), (4, 0), (4, 1)], "the RAM waits for its acknowledgement; the board does not wait for the RAM");
+
+        // Patience runs out: the RAM steps again without the acknowledgement.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        fake.mute.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!output.apply(&frame([30, 10, 77, 10, 99]), &calibration).await.unwrap());
+        pause().await;
+        assert_eq!(fake.zone_writes()[10..], [(0, 0)], "the change held back is written");
+        assert!(output.apply(&frame([30, 10, 77, 10, 99]), &calibration).await.unwrap(), "the late acknowledgements were matched to their own writes");
+        assert_eq!(output.buses.iter().map(|bus| bus.unanswered).collect::<Vec<_>>(), vec![1, 1]);
     }
 
     #[test]
