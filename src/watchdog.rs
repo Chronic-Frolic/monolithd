@@ -42,7 +42,8 @@ const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// signal. The RAM stays powered in suspend and keeps its last frame (found 2026-11-29):
 /// releasing the delay as soon as QLC+ accepted the request left the sticks on the
 /// pre-sleep cue, and a fixed 2 s hold left them on a dimmed cue, because QLC+ fades the
-/// stopped cue out over its own authored fade-out (2.5 s for Ice Drift). Waiting for the
+/// stopped cue out over its own authored fade-out (2.5 s for Ice Drift then; 1 s since
+/// 2026-12-06). Waiting for the
 /// confirmed dark frame follows whatever fade the showing look has.
 /// logind allows a delay inhibitor 5 s here (InhibitDelayMaxUSec).
 const QUIET_CAP: Duration = Duration::from_millis(4500);

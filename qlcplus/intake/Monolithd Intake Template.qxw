@@ -2862,7 +2862,7 @@
    <FixtureVal ID="112">0,0,1,210,2,255</FixtureVal>
   </Function>
   <Function ID="18" Type="Chaser" Name="State — Pre-Sleep">
-   <Speed FadeIn="2500" FadeOut="2500" Duration="2500"/>
+   <Speed FadeIn="2500" FadeOut="1000" Duration="2500"/>
    <Direction>Forward</Direction>
    <RunOrder>Loop</RunOrder>
    <Step Number="0">12</Step>
