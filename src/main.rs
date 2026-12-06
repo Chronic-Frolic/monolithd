@@ -16,6 +16,7 @@ mod openrgb_sdk;
 mod paths;
 mod hardware;
 mod input_activity;
+mod jellyfin;
 mod job;
 mod sleep_policy;
 mod steam;

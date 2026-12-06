@@ -14,7 +14,8 @@
 //! that does not belong to a running game, so an idle game on its menu music still sleeps);
 //! a wake; an ssh login; agent work on this machine (owner decision 2026-11-24, after a
 //! suspend at 22:52 on 2026-11-23 cut off an agent working over ssh and every Remote Control
-//! server). Logins and agent work are momentary: each restarts the clock, and the source reads
+//! server); Jellyfin playback that is not paused (owner decision 2026-09-25: remote playback
+//! counts, like music; see `jellyfin.rs`). Logins and agent work are momentary: each restarts the clock, and the source reads
 //! active for `MOMENTARY_ACTIVE` afterwards so the log shows the burst. Logins are read from
 //! sshd's `Accepted` lines in the journal (agents on the laptop run one-shot ssh commands,
 //! which last about a second); agent work is a Claude Code hook on this machine touching
@@ -39,7 +40,7 @@
 //! `config/sleep.toml`, re-read every minute. The verdict is logged on change, summarised
 //! every 15 minutes, and written to `$XDG_RUNTIME_DIR/monolith-events/sleep-policy.json`.
 
-use crate::{controller, input_activity, paths};
+use crate::{controller, input_activity, jellyfin, paths};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,6 +114,7 @@ enum Source {
     Jobs,
     Input,
     Audio,
+    Jellyfin,
     Ssh,
     Agents,
     RemoteDesktop,
@@ -120,7 +122,7 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 7] = [Source::Jobs, Source::Input, Source::Audio, Source::Ssh, Source::Agents, Source::RemoteDesktop, Source::Streaming];
+    const ALL: [Source; 8] = [Source::Jobs, Source::Input, Source::Audio, Source::Jellyfin, Source::Ssh, Source::Agents, Source::RemoteDesktop, Source::Streaming];
 
     /// Whether this source can hold the machine awake or restart the quiet clock. Remote
     /// sessions are logged for evidence but count only through the input they produce.
@@ -133,6 +135,7 @@ impl Source {
             Source::Jobs => "jobs",
             Source::Input => "input",
             Source::Audio => "music",
+            Source::Jellyfin => "jellyfin",
             Source::Ssh => "ssh",
             Source::Agents => "agents",
             Source::RemoteDesktop => "remote desktop",
@@ -470,6 +473,35 @@ async fn follow_input(updates: mpsc::Sender<Update>) {
     }
 }
 
+/// Jellyfin playback (`jellyfin.rs`), in its own task: a hung connection (each poll is capped
+/// at a few seconds anyway) must never delay the wake detection and inhibitor reads below.
+async fn follow_jellyfin(updates: mpsc::Sender<Update>) {
+    let mut tick = interval(Duration::from_secs(10));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut running = None::<bool>;
+    loop {
+        tick.tick().await;
+        let reading = match jellyfin::poll().await {
+            Ok(jellyfin::Playback::NotRunning) => {
+                if running != Some(false) {
+                    let _ = updates.send(Update::Note(format!("jellyfin: nothing listens on {}, so nobody is watching (idle)", jellyfin::ADDRESS))).await;
+                }
+                running = Some(false);
+                Reading::Idle
+            }
+            Ok(jellyfin::Playback::Playing(sessions)) => {
+                if running == Some(false) {
+                    let _ = updates.send(Update::Note("jellyfin: answering again".into())).await;
+                }
+                running = Some(true);
+                if sessions.is_empty() { Reading::Idle } else { Reading::Active(sessions.join("; ")) }
+            }
+            Err(error) => Reading::Unknown(error),
+        };
+        let _ = updates.send(Update::Reading(Source::Jellyfin, reading)).await;
+    }
+}
+
 async fn follow_polled(updates: mpsc::Sender<Update>) {
     let mut tick = interval(Duration::from_secs(10));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -644,6 +676,7 @@ pub async fn run(arguments: Vec<String>) -> Result<(), String> {
     eprintln!("monolithd sleep-policy: {}; quiet period {} min, cue {} min; {}", if config.suspend { "SUSPENDS" } else { "observe only" }, config.quiet_minutes, config.cue_minutes, paths::describe());
     let (sender, mut updates) = mpsc::channel(256);
     tokio::spawn(follow_input(sender.clone()));
+    tokio::spawn(follow_jellyfin(sender.clone()));
     tokio::spawn(follow_polled(sender));
     let mut policy = Policy::new(Instant::now());
     let mut evaluate = interval(Duration::from_secs(5));
@@ -826,7 +859,7 @@ mod tests {
     fn unknown_sources_hold_the_machine_awake() {
         let start = Instant::now();
         let policy = Policy::new(start);
-        assert!(matches!(policy.verdict(start + 3 * HOUR, 2 * HOUR).state, State::Busy(reasons) if reasons.len() == 5), "jobs, input, music, ssh and agents; remote sessions never hold it");
+        assert!(matches!(policy.verdict(start + 3 * HOUR, 2 * HOUR).state, State::Busy(reasons) if reasons.len() == 6), "jobs, input, music, jellyfin, ssh and agents; remote sessions never hold it");
     }
 
     #[test]
@@ -854,6 +887,18 @@ mod tests {
         assert_eq!(verdict.state, State::Counting(2 * HOUR));
         assert_eq!((verdict.quiet_since, verdict.restarted_by.as_str()), (start + 100 * S, "music"));
         assert_eq!(policy.verdict(start + HOUR, 2 * HOUR).state, State::Counting(HOUR + 100 * S));
+    }
+
+    #[test]
+    fn jellyfin_playback_holds_the_clock_and_a_pause_restarts_it() {
+        let start = Instant::now();
+        let mut policy = quiet_policy(start);
+        policy.set(Source::Jellyfin, Reading::Active("Sintel on TV (viewer)".into()), start + 10 * S);
+        assert!(matches!(policy.verdict(start + 3 * HOUR, 2 * HOUR).state, State::Busy(_)), "a film longer than the quiet period is not cut");
+        let paused = start + 3 * HOUR;
+        policy.set(Source::Jellyfin, Reading::Idle, paused);
+        let verdict = policy.verdict(paused + HOUR, 2 * HOUR);
+        assert_eq!((verdict.state, verdict.restarted_by.as_str()), (State::Counting(HOUR), "jellyfin"), "a pause gets one full quiet period");
     }
 
     #[test]

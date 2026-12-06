@@ -28,7 +28,8 @@ workspace.
 - **Watchdog** (`monolithd watchdog`): holds off suspend while a job runs (capped at
   6 hours), and hands the lights over cleanly around sleep and wake.
 - **Sleep policy** (`monolithd sleep-policy`): decides when the machine would suspend:
-  a quiet period (2 hours by default) after the last job, input or music. Input comes
+  a quiet period (2 hours by default) after the last job, input, music or Jellyfin
+  playback. Input comes
   from a small sandboxed service that reads the kernel's input devices and publishes
   only the time of the last input, so it works the same in Desktop Mode, Gaming Mode
   and over Moonlight. It tells music from game audio. With `suspend = true` in
@@ -82,6 +83,11 @@ A new reporter built into the daemon follows the same rules through `src/reporte
   idle.
 - **Music detection** needs PipeWire with `pactl`. Streams from processes launched by
   Steam count as game audio, not music.
+- **Jellyfin playback** is read from Jellyfin's `/Sessions` on `127.0.0.1:18451` with an
+  API key in `~/.config/monolith/jellyfin.env` (`JELLYFIN_API_KEY=…`); both are constants
+  in `src/jellyfin.rs`. Paused playback counts as idle. If nothing listens on the port,
+  the source reads idle; if Jellyfin answers but the key is missing or refused, it reads
+  unknown, and the machine never counts as idle.
 - **Storage health** is btrfs only. Device errors and missing devices come from
   `/sys/fs/btrfs`, unprivileged. Scrub progress and results need root: btrfs keeps them
   in a root-only file. So scrubs run through the root wrapper in `systemd/root/`, which
