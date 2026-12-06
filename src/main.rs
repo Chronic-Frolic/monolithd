@@ -6,6 +6,7 @@ mod config;
 mod controller;
 mod e131;
 mod gateway;
+mod qbittorrent;
 mod qlc;
 mod registry;
 mod remote;

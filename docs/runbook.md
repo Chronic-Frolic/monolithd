@@ -90,6 +90,40 @@ restarts at the pause and a paused film gets one quiet period before the suspend
   (an API-key session shows in `/Sessions` like a real one) and checks active, then paused
   and idle with the clock restarted at the pause (3/3 on 2026-12-05).
 
+## qBittorrent downloads (2026-12-06)
+
+`monolith-reporters` follows qBittorrent (`src/qbittorrent.rs`): every 5 s it reads
+`/api/v2/torrents/info?filter=downloading` on `127.0.0.1:18446`, plus the job's own torrents
+by hash once they leave that list, so it can tell finished from stopped or removed. A
+download is a controller job, so it holds the watchdog's sleep block like any other job.
+
+- **Owner decision 2026-12-06: stalled and queued downloads never hold the machine.** Only
+  data arriving (`downloading`, `forcedDL`, metadata at a rate above zero) starts and holds a
+  job. Disk work on a download (`moving` out of the temp folder, `checkingDL`, `allocating`)
+  keeps a running job but never starts one. When nothing in a job has received data for
+  60 s, the job fails "no data arriving: N downloads stalled or queued"; the 60 s rides out
+  a swarm's gaps between pieces. The next data starts a new job.
+- **Bars:** `per_service` (the default) is one job `qbittorrent:downloads` over every
+  unfinished download, in MiB, keeping the ones that finish while it runs, so the bar
+  never moves backwards. `qbittorrent = "per_item"` under `[bars.services]` in
+  `config/reporters.toml` gives each receiving torrent its own job `qbittorrent:<hash>`.
+- **Endings:** complete when every torrent in the job has finished; a torrent stopped by
+  hand, in error, missing its files or removed leaves the job, and a job left empty fails
+  with that reason. qBittorrent not running (connection refused) fails its jobs with no
+  warning. Any other failure for 60 s (login refused, HTTP error, unexpected JSON, timeout)
+  raises warning `qbittorrent:blind` and fails the jobs; the next good read clears it.
+- **Login:** the WebUI account in `~/.config/monolith/qbittorrent.env` (`QBT_USER`,
+  `QBT_PASS`, mode 0600, outside Git), never logged. qBittorrent 5.2 keeps connections
+  open and sizes replies with `Content-Length`, and its host-header check and session
+  cookie (`QBT_SID_8446`) follow the public port: requests say `Host: localhost:8446` with a
+  matching `Referer`. With `Host: 127.0.0.1:18446` the session is refused (probed
+  2026-12-06).
+- **Check:** `monolithd event status` lists `qbittorrent:` jobs;
+  `journalctl --user -u monolith-reporters | grep qbittorrent` has announcements, endings
+  and read failures; `jq .sources.jobs "$XDG_RUNTIME_DIR/monolith-events/sleep-policy.json"`
+  shows the hold. server-config's `media-e2e.py download-hold` adds a small public-domain
+  torrent and checks the job, the sleep hold and the completion, then removes it.
+
 ## OpenRGB SDK baseline
 
 `openrgb-sdk.service` runs the existing OpenRGB AppImage as a rootless, loopback-only

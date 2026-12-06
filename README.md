@@ -21,8 +21,8 @@ workspace.
 - **The controller** (`monolithd controller`): holds what every zone should show and
   reconciles the lights toward it. Other programs talk to it over a Unix socket.
 - **Reporters** (`monolithd reporters`): Steam downloads read live from the Steam
-  client's own download API, btrfs health and scrub progress, and a sweep that ends
-  copy jobs whose process died.
+  client's own download API, qBittorrent downloads from its WebUI API, btrfs health and
+  scrub progress, and a sweep that ends copy jobs whose process died.
 - **Copy jobs** (`monolithd job rsync ARGS...`): an rsync copy as a job, with rsync's
   own overall progress as the bar.
 - **Watchdog** (`monolithd watchdog`): holds off suspend while a job runs (capped at
@@ -88,6 +88,12 @@ A new reporter built into the daemon follows the same rules through `src/reporte
   in `src/jellyfin.rs`. Paused playback counts as idle. If nothing listens on the port,
   the source reads idle; if Jellyfin answers but the key is missing or refused, it reads
   unknown, and the machine never counts as idle.
+- **qBittorrent downloads** are read from its WebUI API on `127.0.0.1:18446`, logged in
+  with the WebUI account in `~/.config/monolith/qbittorrent.env` (`QBT_USER=…`,
+  `QBT_PASS=…`); requests say `Host: localhost:8446`, the WebUI's public address, which
+  its host-header check and session cookie expect. All three are constants in
+  `src/qbittorrent.rs`. Only downloads receiving data hold a job; stalled and queued ones
+  never keep the machine awake.
 - **Storage health** is btrfs only. Device errors and missing devices come from
   `/sys/fs/btrfs`, unprivileged. Scrub progress and results need root: btrfs keeps them
   in a root-only file. So scrubs run through the root wrapper in `systemd/root/`, which
@@ -159,7 +165,7 @@ sockets in `$XDG_RUNTIME_DIR/monolith-events/`, the Python venv and backups in
     monolithd event pause | resume           stop or resume the controller acting on the plant
     monolithd calibrate --show               list the gains and what full white becomes
     monolithd calibrate ZONE R G B           set a zone gain (0.0 to 1.0), applied within a second
-    monolithd reporters [--dry-run]          the reporters service: Steam downloads, storage health and scrubs, copy-job sweep
+    monolithd reporters [--dry-run]          the reporters service: Steam and qBittorrent downloads, storage health and scrubs, copy-job sweep
     monolithd job rsync ARGS...              run an rsync copy as a job with rsync's own progress
     monolithd storage-status MOUNT...        print what the storage observer sees, once
     monolithd sleep-policy                   observe when the machine would suspend
