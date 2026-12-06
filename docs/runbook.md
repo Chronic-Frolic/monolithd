@@ -78,10 +78,12 @@ restarts at the pause and a paused film gets one quiet period before the suspend
   watch). No key, HTTP 401, a timeout or unexpected JSON reads unknown, which holds the
   machine awake until fixed; the reason is in the journal and in `sleep-policy.json`.
 - **A client that vanishes mid-film** (TV switched off) stops reporting progress. Jellyfin ends
-  such a playback by itself: measured 2026-12-05, a client that reported Playing and then
-  nothing lost its `NowPlayingItem` after 8 min, and the source read idle 10 s later. So a
-  vanished client holds the machine for about 10 min at most. Jellyfin never ends a paused
-  session here (`InactiveSessionThreshold` 0), but paused already reads idle.
+  such a playback by itself: its `SessionManager.CheckForIdlePlayback` runs every 5 min and
+  stops any playback with no check-in for more than 5 min, so the worst case is about 10 min,
+  plus this source's 10 s poll. Measured 2026-12-05: a client that reported Playing at
+  19:37:07 and then nothing was dropped between 19:44:47 and 19:44:56 (about 7¾ min), and
+  the policy logged `jellyfin: idle` at 19:44:56. Jellyfin never ends a paused session here
+  (`InactiveSessionThreshold` 0), but paused already reads idle.
 - **Check:** `jq .sources.jellyfin "$XDG_RUNTIME_DIR/monolith-events/sleep-policy.json"`, or
   `journalctl --user -u monolith-sleep-policy | grep jellyfin:`. server-config's
   `media-e2e.py sleep-hold` fakes a playing client through Jellyfin's playback reporting API
