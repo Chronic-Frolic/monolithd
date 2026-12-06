@@ -63,6 +63,31 @@ Each source reads active for five minutes after its latest event, so the journal
 call longer than the quiet period (one hour since 2026-11-29) is not covered: hold a block around it,
 `systemd-inhibit --what=sleep --mode=block --who=agent --why="<task>" <command>`.
 
+## Jellyfin playback (2026-12-05)
+
+The sleep policy's `jellyfin` source (`src/jellyfin.rs`) asks Jellyfin's `/Sessions` on
+`127.0.0.1:18451` every 10 s, in its own task, each poll capped at 3 s. A session with a
+`NowPlayingItem` that is not paused counts as activity. A pause reads idle, so the quiet clock
+restarts at the pause and a paused film gets one quiet period before the suspend.
+
+- **Key:** the Jellyfin API key named `monolithd` (Dashboard → API Keys; created by
+  server-config's `jellyfin-setup.py`) in `~/.config/monolith/jellyfin.env` as
+  `JELLYFIN_API_KEY=…`, mode 0600, outside Git. Jellyfin 12.2 takes it only in
+  `Authorization: MediaBrowser Token="…"`; `X-Emby-Token` gets 401.
+- **Readings:** nothing listening on the port reads idle (Jellyfin is down, so nobody can
+  watch). No key, HTTP 401, a timeout or unexpected JSON reads unknown, which holds the
+  machine awake until fixed; the reason is in the journal and in `sleep-policy.json`.
+- **A client that vanishes mid-film** (TV switched off) stops reporting progress. Jellyfin ends
+  such a playback by itself: measured 2026-12-05, a client that reported Playing and then
+  nothing lost its `NowPlayingItem` after 8 min, and the source read idle 10 s later. So a
+  vanished client holds the machine for about 10 min at most. Jellyfin never ends a paused
+  session here (`InactiveSessionThreshold` 0), but paused already reads idle.
+- **Check:** `jq .sources.jellyfin "$XDG_RUNTIME_DIR/monolith-events/sleep-policy.json"`, or
+  `journalctl --user -u monolith-sleep-policy | grep jellyfin:`. server-config's
+  `media-e2e.py sleep-hold` fakes a playing client through Jellyfin's playback reporting API
+  (an API-key session shows in `/Sessions` like a real one) and checks active, then paused
+  and idle with the clock restarted at the pause (3/3 on 2026-12-05).
+
 ## OpenRGB SDK baseline
 
 `openrgb-sdk.service` runs the existing OpenRGB AppImage as a rootless, loopback-only
