@@ -7,7 +7,7 @@
 use crate::config::{self, Calibration, Gain, Layout, Zone};
 use crate::e131::QlcFrame;
 use crate::openrgb_sdk::{Client, Color, Controller, Written};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -18,8 +18,16 @@ const QLC_FRAME: Duration = Duration::from_millis(20);
 /// Added to a bus's measured step time before it is rounded up to whole QLC+ frames, so a step
 /// that takes almost exactly a whole number of frames does not flip between two paces.
 const PACE_MARGIN: Duration = Duration::from_millis(4);
-/// How many recent steps a bus's pace is taken from (their median, so one slow step is ignored).
+/// How many recent steps a pace is taken from (their median, so one slow step is ignored).
 const PACE_STEPS: usize = 9;
+/// A pace is first set once this many steps have been timed. Until then the acknowledgements
+/// alone hold the bus back; the first step after a resume takes several times as long as the rest.
+const PACE_MIN_STEPS: usize = 5;
+/// A slower pace is taken at once; a faster one only after the recent steps have allowed it
+/// for this long without a break. The RAM's four sticks take 52 to 62 ms depending on what
+/// else the machine is doing, either side of the 56 ms that fits three frames, and without
+/// this the bus went back and forth between 60 and 80 ms steps (2026-12-05).
+const RECOVER_AFTER: Duration = Duration::from_secs(30);
 /// A step may start this much before it is due: frames arrive with a little jitter.
 const FRAME_SLACK: Duration = Duration::from_millis(8);
 /// How long a bus waits for its acknowledgements before it steps again regardless. No sound
@@ -34,15 +42,55 @@ const LOG_SPACING: Duration = Duration::from_secs(60);
 /// The LEDs QLC+ drives in the ROG eye: the first 15 slots of the board universe.
 const EYE_LEDS: usize = 5;
 
-/// Whole QLC+ frames between the steps of a bus whose recent steps took `costs`.
-fn pace_frames(costs: &VecDeque<Duration>) -> u32 {
-    if costs.is_empty() {
-        return 1;
-    }
+fn median(costs: &VecDeque<Duration>) -> Option<Duration> {
     let mut sorted: Vec<Duration> = costs.iter().copied().collect();
     sorted.sort();
-    let median = sorted[sorted.len() / 2];
-    ((median + PACE_MARGIN).as_micros().div_ceil(QLC_FRAME.as_micros()) as u32).max(1)
+    sorted.get(sorted.len() / 2).copied()
+}
+
+/// Whole QLC+ frames from a step to the next, when the recent steps like it took `costs`.
+fn pace_frames(costs: &VecDeque<Duration>) -> u32 {
+    median(costs).map_or(1, |median| ((median + PACE_MARGIN).as_micros().div_ceil(QLC_FRAME.as_micros()) as u32).max(1))
+}
+
+/// What a bus has learned about one set of its devices written in one step.
+struct Pace {
+    /// How long the recent steps took, newest last.
+    costs: VecDeque<Duration>,
+    /// Whole QLC+ frames from such a step to the next.
+    frames: u32,
+    /// Since when the recent steps have allowed a faster pace.
+    faster_since: Option<Instant>,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self { costs: VecDeque::new(), frames: 1, faster_since: None }
+    }
+
+    /// Take in how long a step took. Returns the pace when it was just set or changed.
+    fn record(&mut self, cost: Duration, now: Instant) -> Option<u32> {
+        self.costs.push_back(cost);
+        if self.costs.len() > PACE_STEPS {
+            self.costs.pop_front();
+        }
+        if self.costs.len() < PACE_MIN_STEPS {
+            return None;
+        }
+        let first = self.costs.len() == PACE_MIN_STEPS;
+        let needed = pace_frames(&self.costs);
+        if needed >= self.frames {
+            self.faster_since = None;
+            if needed == self.frames {
+                return first.then_some(needed);
+            }
+        } else if now.saturating_duration_since(*self.faster_since.get_or_insert(now)) < RECOVER_AFTER {
+            return None;
+        }
+        self.faster_since = None;
+        self.frames = needed;
+        Some(needed)
+    }
 }
 
 /// The writes of one step, until OpenRGB has acknowledged them all.
@@ -51,6 +99,8 @@ struct Flight {
     writes: Vec<Written>,
     /// When the latest acknowledgement so far arrived.
     acknowledged: Instant,
+    /// The devices written, as bits by their place in `QlcOutput::devices`.
+    set: u32,
 }
 
 enum Landed {
@@ -98,15 +148,17 @@ impl Flight {
 ///
 /// Steps start as QLC+ frames arrive, a whole number of frames apart: the median of the
 /// recent step times plus a margin, rounded up. A slow fade then advances by the same amount
-/// on every step, and a bus with less to write (one stick of four) steps faster by itself.
+/// on every step. How long a step takes depends on which devices it writes, so a pace is
+/// learned for each set of devices written together: one stick of four steps faster than all
+/// four, without either pace disturbing the other. A pace slows down at once and speeds up
+/// only after `RECOVER_AFTER` (see `Pace`).
 struct Bus {
     name: String,
-    /// How long the recent steps took, newest last.
-    costs: VecDeque<Duration>,
-    stepped_at: Option<Instant>,
+    /// What has been learned about each set of devices written together, by the set's bits.
+    paces: HashMap<u32, Pace>,
+    /// When the last step started, and which devices it wrote.
+    stepped: Option<(Instant, u32)>,
     in_flight: Option<Flight>,
-    /// The pace last logged, and when.
-    pace_logged: Option<(u32, Instant)>,
     /// Steps given up on without all their acknowledgements, and when that was last logged.
     unanswered: u32,
     unanswered_logged: Option<Instant>,
@@ -114,30 +166,29 @@ struct Bus {
 
 impl Bus {
     fn new(name: String) -> Self {
-        Self { name, costs: VecDeque::new(), stepped_at: None, in_flight: None, pace_logged: None, unanswered: 0, unanswered_logged: None }
+        Self { name, paces: HashMap::new(), stepped: None, in_flight: None, unanswered: 0, unanswered_logged: None }
     }
 
-    /// Whether the next step is due.
+    /// Whether the next step is due: the last one's pace has passed.
     fn may_step(&self, now: Instant) -> bool {
-        self.stepped_at.is_none_or(|at| now.saturating_duration_since(at) + FRAME_SLACK >= QLC_FRAME * pace_frames(&self.costs))
+        self.stepped.is_none_or(|(at, set)| {
+            let frames = self.paces.get(&set).map_or(1, |pace| pace.frames);
+            now.saturating_duration_since(at) + FRAME_SLACK >= QLC_FRAME * frames
+        })
     }
 
-    fn record(&mut self, cost: Duration, now: Instant) {
-        self.costs.push_back(cost);
-        if self.costs.len() > PACE_STEPS {
-            self.costs.pop_front();
-        }
-        let frames = pace_frames(&self.costs);
-        let changed = self.pace_logged.is_none_or(|(logged, _)| logged != frames);
-        let spaced = self.pace_logged.is_none_or(|(_, at)| now.saturating_duration_since(at) >= LOG_SPACING);
-        if changed && spaced {
+    /// Take in how long a step that wrote `set` took. A pace is logged when it is set or
+    /// changes, which `RECOVER_AFTER` keeps rare.
+    fn record(&mut self, set: u32, cost: Duration, now: Instant) {
+        let pace = self.paces.entry(set).or_insert_with(Pace::new);
+        if let Some(frames) = pace.record(cost, now) {
             eprintln!(
-                "monolithd output: {} steps every {frames} QLC+ frame(s), {} ms; its last step took {:.1} ms",
+                "monolithd output: {}: after a step writing {} device(s) the next starts {frames} QLC+ frame(s) later, {} ms; such a step takes {:.1} ms",
                 self.name,
+                set.count_ones(),
                 (QLC_FRAME * frames).as_millis(),
-                cost.as_secs_f64() * 1000.0
+                median(&pace.costs).unwrap_or(cost).as_secs_f64() * 1000.0
             );
-            self.pace_logged = Some((frames, now));
         }
     }
 
@@ -334,9 +385,10 @@ impl QlcOutput {
     async fn step(&mut self, bus_index: usize, wanted: &[Vec<Color>], now: Instant) -> Result<bool, String> {
         let bus = &mut self.buses[bus_index];
         if let Some(flight) = &mut bus.in_flight {
+            let set = flight.set;
             match flight.landed(now, self.ack_patience)? {
                 Landed::Writing => return Ok(false),
-                Landed::Done(cost) => bus.record(cost, now),
+                Landed::Done(cost) => bus.record(set, cost, now),
                 Landed::Unanswered => bus.note_unanswered(now, self.ack_patience),
             }
             bus.in_flight = None;
@@ -349,6 +401,7 @@ impl QlcOutput {
             return Ok(false);
         }
         let mut writes = Vec::with_capacity(owed.len());
+        let set = owed.iter().fold(0, |set, index| set | 1u32 << index);
         for index in owed {
             let device = &mut self.devices[index];
             let controller = self.controllers.iter().find(|controller| controller.id() == device.controller)
@@ -356,8 +409,8 @@ impl QlcOutput {
             writes.push(controller.write_zone(device.zone, &wanted[index]).await?);
             device.sent = Some((wanted[index].clone(), now));
         }
-        bus.stepped_at = Some(now);
-        bus.in_flight = Some(Flight { started: now, writes, acknowledged: now });
+        bus.stepped = Some((now, set));
+        bus.in_flight = Some(Flight { started: now, writes, acknowledged: now, set });
         Ok(false)
     }
 }
@@ -480,14 +533,55 @@ mod probe_tests {
         let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
         let mut bus = Bus::new("test".to_owned());
         assert!(bus.may_step(at(0)), "a new bus steps at once");
-        bus.costs = costs(&[51.3; 9]);
-        bus.stepped_at = Some(at(0));
+        let (four_sticks, one_stick) = (0b1111, 0b0100);
+        for _ in 0..PACE_MIN_STEPS {
+            bus.record(four_sticks, Duration::from_micros(51_300), at(0));
+            bus.record(one_stick, Duration::from_micros(13_900), at(0));
+        }
+        bus.stepped = Some((at(0), four_sticks));
         assert!(!bus.may_step(at(20)));
         assert!(!bus.may_step(at(41)), "the second frame, arriving late");
         assert!(bus.may_step(at(56)), "the third frame, arriving early");
         assert!(bus.may_step(at(60)));
-        bus.costs = costs(&[13.9; 9]);
-        assert!(bus.may_step(at(20)), "one stick: every frame");
+        bus.stepped = Some((at(0), one_stick));
+        assert!(bus.may_step(at(20)), "after one stick: the next frame, whatever four sticks take");
+        bus.stepped = Some((at(0), 0b0011));
+        assert!(bus.may_step(at(20)), "a set not timed yet is held back by its acknowledgements alone");
+    }
+
+    #[test]
+    fn a_pace_slows_at_once_and_speeds_up_only_after_a_steady_half_minute() {
+        let start = Instant::now();
+        let at = |milliseconds: u64| start + Duration::from_millis(milliseconds);
+        let (fast, slow) = (Duration::from_millis(52), Duration::from_millis(62));
+        let mut pace = Pace::new();
+        for step in 0..4 {
+            assert_eq!(pace.record(Duration::from_millis(250), at(step * 60)), None, "too few steps timed");
+        }
+        assert_eq!(pace.frames, 1, "slow first steps after a resume set no pace");
+        let mut pace = Pace::new();
+        for step in 0..4 {
+            assert_eq!(pace.record(fast, at(step * 60)), None);
+        }
+        assert_eq!(pace.record(fast, at(240)), Some(3), "set: 52 ms fits three frames");
+
+        for step in 0..4 {
+            assert_eq!(pace.record(slow, at(1_000 + step * 60)), None, "a few slow steps change nothing");
+        }
+        assert_eq!(pace.record(slow, at(1_240)), Some(4), "most of the recent steps are slow: slower at once");
+
+        for step in 0..9 {
+            assert_eq!(pace.record(fast, at(2_000 + step * 60)), None, "fast again, but not for long enough");
+        }
+        assert_eq!(pace.record(fast, at(20_000)), None);
+        for step in 0..5 {
+            assert_eq!(pace.record(slow, at(21_000 + step * 60)), None, "a slow stretch at the slower pace changes nothing");
+        }
+        for step in 0..5 {
+            assert_eq!(pace.record(fast, at(22_000 + step * 60)), None);
+        }
+        assert_eq!(pace.record(fast, at(51_000)), None, "the slow stretch restarted the wait");
+        assert_eq!(pace.record(fast, at(52_300)), Some(3), "half a minute of steps that fit: faster again");
     }
 
     #[test]
