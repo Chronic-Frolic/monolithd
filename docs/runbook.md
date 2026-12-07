@@ -124,6 +124,60 @@ download is a controller job, so it holds the watchdog's sleep block like any ot
   shows the hold. server-config's `media-e2e.py download-hold` adds a small public-domain
   torrent and checks the job, the sleep hold and the completion, then removes it.
 
+## Steam's Sleep wins over the job block (2026-12-07)
+
+Steam's Gaming Mode plays its suspend animation and blacks the picture *before* it asks
+logind to suspend. If a block-mode sleep inhibitor refuses the suspend, Steam waits for a
+resume that never comes:
+
+- the picture stays black, though the Steam menu still opens over it;
+- Steam ignores every later Sleep ("Ignoring suspend request while a suspend operation is in
+  progress");
+- it ends only with a real suspend and wake, or a Steam restart.
+
+This is ValveSoftware/SteamOS#2619, still open; details and restore steps are in
+server-config `runbooks/steam-suspend.md`. Owner decision 2026-12-07: a Sleep chosen in
+Steam's menu wins over the watchdog's job block.
+
+- **Trigger:** the sleep policy follows the journal for Steam's own line
+  `Error org.freedesktop.login1.BlockedByInhibitorLock`.
+- **When it acts:** all of these must hold.
+  - It was not Steam's idle timer. Steam's power log
+    (`~/.local/share/Steam/logs/steamui_system.txt`) has no
+    `k_ESystemPowerState_Sleep … ComputeNextPowerState` line within 15 s before the refusal.
+    That line comes 2 to 3 s before an idle-timer refusal; a menu Sleep writes none.
+  - The watchdog's job block (`Monolith-Event-Watchdog`) is the only block-mode sleep
+    inhibitor at that moment.
+  - `suspend = true` in `config/sleep.toml`.
+  - The refusal is under 60 s old.
+- **What it does:**
+  1. Writes `$XDG_RUNTIME_DIR/monolith-events/sleep-request.json`
+     (`{"until_unix": now + 90, "reason": …}`).
+  2. The watchdog reads it every second and drops its job block while the request is fresh.
+     It never takes a request more than 300 s ahead, and it keeps the 6 h cap's start time.
+  3. The policy waits up to 15 s for no sleep block at all, then runs plain
+     `systemctl suspend`.
+  4. Jobs are frozen across the sleep, not ended. The wake (or the request's own expiry)
+     withdraws the request, and the watchdog re-takes the block at its next 10 s health tick
+     if a job is still active.
+- **What it leaves alone, logged as "not overriding: …":**
+  - an idle-timer sleep;
+  - any other block: the manual block, `jellyfin-daily-tasks`, `refused-suspend-test`;
+  - no block at all;
+  - an unreadable power log or inhibitor list;
+  - observe-only mode.
+
+  Each of those still leaves Steam stuck until a resume. Only the menu's Sleep was
+  observed; a Sleep from the power button is untested.
+- **Check:** `journalctl --user -u monolith-sleep-policy | grep -i steam` has every refusal
+  and the decision; `journalctl --user -u monolith-watchdog | grep "sleep request"` has the
+  yield.
+- **Dry run without a suspend:** hold a foreign lock
+  (`systemd-inhibit --what=sleep --mode=block --who=dry-run --why=test sleep 120`), then
+  `logger -t steam "test: org.freedesktop.login1.BlockedByInhibitorLock"`. The policy must
+  log "not overriding: other sleep blocks: dry-run: test". Without the foreign lock, the same
+  line suspends the machine when a job holds the block.
+
 ## OpenRGB SDK baseline
 
 `openrgb-sdk.service` runs the existing OpenRGB AppImage as a rootless, loopback-only

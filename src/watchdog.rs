@@ -15,6 +15,13 @@
 //! so its independent ~1 s reconcile loop cannot race the pre-sleep quiet handoff.
 //! This does not start or restart the controller process -- it only holds the
 //! already-running controller's own loop for the length of the sleep transition.
+//!
+//! The job block yields to a sleep request (2026-12-07, owner decision "Sleep wins"): while
+//! `$XDG_RUNTIME_DIR/monolith-events/sleep-request.json` holds a fresh request, the
+//! block is released and not re-taken, checked every second. Only the sleep policy writes
+//! it, when Steam's menu Sleep was refused by this block alone (see `sleep_policy.rs`). The
+//! request carries its own expiry (at most `SLEEP_REQUEST_MAX`), so a policy that dies
+//! mid-way cannot leave jobs unprotected for long. The watchdog still never suspends.
 
 use crate::controller::zone_suffix;
 use crate::registry::Registry;
@@ -51,6 +58,12 @@ const QUIET_CAP: Duration = Duration::from_millis(4500);
 /// reports when that finishes.
 const DARK_MARGIN: Duration = Duration::from_millis(500);
 const QUIET_POLL: Duration = Duration::from_millis(50);
+/// How often the sleep request is read, so the job block is gone within about a second of
+/// it instead of at the next health tick.
+const SLEEP_REQUEST_POLL: Duration = Duration::from_secs(1);
+/// A request further in the future than this is ignored as malformed.
+pub const SLEEP_REQUEST_MAX: u64 = 300;
+const SLEEP_REQUEST_FILE: &str = "sleep-request.json";
 
 // ---------------------------------------------------------------- config/watchdog.toml
 
@@ -124,6 +137,29 @@ fn runtime_directory() -> Result<PathBuf, String> {
 
 fn heartbeat_path() -> Result<PathBuf, String> {
     Ok(runtime_directory()?.join("watchdog-status.json"))
+}
+
+/// Where the sleep policy asks the job block to yield.
+pub fn sleep_request_path() -> Result<PathBuf, String> {
+    Ok(runtime_directory()?.join(SLEEP_REQUEST_FILE))
+}
+
+/// The request file's body: until when the block should yield, and why.
+pub fn sleep_request_body(until_unix: u64, reason: &str) -> String {
+    format!("{}\n", json!({ "until_unix": until_unix, "reason": reason }))
+}
+
+/// Pure: the reason of a request that is still in force at `now_unix`, if any. Expired,
+/// unparsable or implausibly far-future requests count as none, so the block holds.
+pub fn read_sleep_request(text: &str, now_unix: u64) -> Option<String> {
+    let request: Value = serde_json::from_str(text).ok()?;
+    let until = request["until_unix"].as_u64()?;
+    (until > now_unix && until <= now_unix + SLEEP_REQUEST_MAX).then(|| request["reason"].as_str().unwrap_or("no reason given").to_owned())
+}
+
+fn current_sleep_request() -> Option<String> {
+    let text = std::fs::read_to_string(sleep_request_path().ok()?).ok()?;
+    read_sleep_request(&text, SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
 }
 
 /// Holds a systemd-logind sleep inhibitor as a child process, released by
@@ -337,7 +373,20 @@ impl JobBlock {
         Self { inhibitor: Inhibitor::new("block", "Monolith-Event-Watchdog", "a job is actively running"), held_since: None, capped: false }
     }
 
-    async fn update(&mut self, jobs_active: bool) -> bool {
+    /// Release the block for a sleep request. `held_since` and `capped` are kept, so the
+    /// 6 h cap still counts from the start of this stretch of activity.
+    async fn yield_to(&mut self, reason: &str) -> bool {
+        if self.inhibitor.held() {
+            self.inhibitor.release().await;
+            eprintln!("monolithd watchdog: job block released for a sleep request ({reason})");
+        }
+        false
+    }
+
+    async fn update(&mut self, jobs_active: bool, sleep_request: Option<&str>) -> bool {
+        if let Some(reason) = sleep_request {
+            return self.yield_to(reason).await;
+        }
         if !jobs_active {
             if self.inhibitor.held() {
                 self.inhibitor.release().await;
@@ -351,7 +400,8 @@ impl JobBlock {
             match self.inhibitor.acquire().await {
                 Ok(()) => {
                     eprintln!("monolithd watchdog: a job is active; blocking sleep");
-                    self.held_since = Some(Instant::now());
+                    // Kept across a yield (see `yield_to`); otherwise None here.
+                    self.held_since.get_or_insert_with(Instant::now);
                 }
                 Err(error) => eprintln!("monolithd watchdog: could not block sleep for the active job: {error}"),
             }
@@ -370,11 +420,29 @@ impl JobBlock {
 /// Update the block inhibitor to match `jobs_active`, and record its actual
 /// resulting state (not the intent) in `SharedState`.
 async fn update_block_inhibitor(state: &Mutex<SharedState>, block: &Mutex<JobBlock>, jobs_active: bool) {
-    let held_now = block.lock().await.update(jobs_active).await;
+    let request = current_sleep_request();
+    let held_now = block.lock().await.update(jobs_active, request.as_deref()).await;
+    record_block_state(state, held_now).await;
+}
+
+async fn record_block_state(state: &Mutex<SharedState>, held_now: bool) {
     let mut guard = state.lock().await;
     if guard.jobs_blocking_sleep != held_now {
         guard.jobs_blocking_sleep = held_now;
         write_heartbeat(&guard);
+    }
+}
+
+/// Between health ticks, drop the job block as soon as a sleep request appears. Re-taking
+/// it is left to the health loop, which knows whether a job is still active.
+async fn sleep_request_loop(state: Arc<Mutex<SharedState>>, block: Arc<Mutex<JobBlock>>) {
+    let mut ticks = interval(SLEEP_REQUEST_POLL);
+    loop {
+        ticks.tick().await;
+        if let Some(reason) = current_sleep_request() {
+            let held_now = block.lock().await.yield_to(&reason).await;
+            record_block_state(&state, held_now).await;
+        }
     }
 }
 
@@ -606,13 +674,25 @@ pub async fn run() -> Result<(), String> {
     eprintln!("monolithd watchdog: watching controller health (every {} s) and sleep/wake", HEALTH_INTERVAL.as_secs());
     let delay = Arc::new(Mutex::new(Inhibitor::new("delay", "Monolith-Event-Watchdog", "RGB suspend handoff")));
     let block = Arc::new(Mutex::new(JobBlock::new()));
-    tokio::join!(health_loop(state.clone(), block), sleep_loop(state, delay));
+    tokio::join!(health_loop(state.clone(), block.clone()), sleep_request_loop(state.clone(), block), sleep_loop(state, delay));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sleep_request_holds_only_while_fresh_and_plausible() {
+        let body = sleep_request_body(1_000_090, "Steam's Sleep at 15:39 was refused by the job block");
+        assert_eq!(read_sleep_request(&body, 1_000_000).as_deref(), Some("Steam's Sleep at 15:39 was refused by the job block"));
+        assert_eq!(read_sleep_request(&body, 1_000_090), None, "expired at its own time");
+        assert_eq!(read_sleep_request(&body, 1_000_200), None, "and after");
+        assert_eq!(read_sleep_request(&sleep_request_body(1_000_000 + SLEEP_REQUEST_MAX + 1, "far"), 1_000_000), None, "a far-future request is ignored");
+        assert_eq!(read_sleep_request("not json", 1_000_000), None);
+        assert_eq!(read_sleep_request(r#"{"reason":"no expiry"}"#, 1_000_000), None, "no expiry, no yield");
+        assert_eq!(read_sleep_request(r#"{"until_unix":1000010}"#, 1_000_000).as_deref(), Some("no reason given"));
+    }
 
     #[test]
     fn describes_when_the_quiet_look_went_dark() {
@@ -676,10 +756,25 @@ mod tests {
         let mut block = JobBlock::new();
         block.capped = true;
         block.held_since = Some(Instant::now() - Duration::from_secs(3600));
-        assert!(!block.update(true).await, "still capped, must not re-acquire while jobs_active stays true");
+        assert!(!block.update(true, None).await, "still capped, must not re-acquire while jobs_active stays true");
         assert!(block.capped, "the latch is not cleared by jobs_active alone");
-        assert!(!block.update(false).await, "jobs_active going false clears it");
+        assert!(!block.update(false, None).await, "jobs_active going false clears it");
         assert!(!block.capped, "a fresh job (jobs_active false then true) gets its own window");
+    }
+
+    #[tokio::test]
+    async fn a_sleep_request_releases_without_resetting_the_cap() {
+        // No inhibitor is held here, so nothing is spawned or released; this proves a yield
+        // neither acquires nor forgets how long the stretch of activity has lasted.
+        let mut block = JobBlock::new();
+        let since = Instant::now() - Duration::from_secs(3600);
+        block.held_since = Some(since);
+        assert!(!block.update(true, Some("Steam's Sleep")).await, "a request means no block, even with a job active");
+        assert_eq!(block.held_since, Some(since), "the 6 h cap still counts from the job's start");
+        assert!(!block.capped);
+        block.capped = true;
+        assert!(!block.update(true, Some("Steam's Sleep")).await);
+        assert!(block.capped, "a yield does not lift the latch either");
     }
 
     #[tokio::test]

@@ -35,17 +35,33 @@
 //! block and every other program's block still hold. A failed suspend is logged, raised as
 //! a warning, and retried after ten minutes, never in a loop.
 //!
+//! Steam's Sleep wins over the job block (owner decision 2026-12-07). Steam's Gaming Mode
+//! plays its suspend animation and blacks the picture before it asks logind to suspend; when
+//! logind refuses, Steam waits for a resume that never comes, with a black picture, and
+//! ignores every later Sleep until it resumes or restarts (ValveSoftware/SteamOS#2619;
+//! server-config `runbooks/steam-suspend.md`). So when Steam logs that logind refused its
+//! suspend (`BlockedByInhibitorLock`), and Steam's power log shows it was not its own idle
+//! timer (that writes a "ComputeNextPowerState" sleep line first; a menu Sleep writes none),
+//! and the watchdog's job block is the only block-mode sleep inhibitor at that moment, and
+//! suspending is switched on: the policy asks the watchdog to yield its block
+//! (`watchdog::sleep_request_path`, expiring on its own), waits for it to go, and suspends.
+//! Jobs are frozen across the sleep, not ended. Anything else is logged and left alone: an
+//! idle-timer sleep, other blocks (the manual block, a service's own lock), no block at all,
+//! an unreadable power log. Those still leave Steam stuck until a resume.
+//!
 //! The quiet clock uses `Instant`, which does not advance during suspend, so a missed wake
 //! signal can never cause an immediate second suspend. The period comes from
 //! `config/sleep.toml`, re-read every minute. The verdict is logged on change, summarised
 //! every 15 minutes, and written to `$XDG_RUNTIME_DIR/monolith-events/sleep-policy.json`.
 
-use crate::{controller, input_activity, jellyfin, paths};
+use crate::{controller, input_activity, jellyfin, paths, watchdog};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{interval, MissedTickBehavior};
@@ -71,6 +87,22 @@ const SUSPEND_WARNING: &str = "sleep-policy:suspend-failed";
 const MOMENTARY_ACTIVE: f64 = 300.0;
 /// Touched by the Claude Code hook (UserPromptSubmit, PreToolUse, Stop) on this machine.
 const AGENT_MARKER: &str = "agent-activity";
+/// What Steam's main process logs when logind refuses its suspend (seen 2026-12-07 for both
+/// its idle timer and the menu's Sleep).
+const STEAM_REFUSAL: &str = "org.freedesktop.login1.BlockedByInhibitorLock";
+/// Steam's power log, rotated by size; relative to the home directory.
+const STEAM_POWER_LOGS: [&str; 2] = [".local/share/Steam/logs/steamui_system.previous.txt", ".local/share/Steam/logs/steamui_system.txt"];
+/// Only the end of each power log is read.
+const STEAM_POWER_LOG_TAIL: u64 = 256 * 1024;
+/// Steam's idle timer writes its sleep line 2 to 3 s before the refusal (02:25:43 → 02:25:45,
+/// 10:05:02 → 10:05:05 on 2026-12-07); a line this close before it marks the sleep as the timer's.
+const IDLE_SLEEP_WINDOW: u64 = 15;
+/// A refusal older than this when it arrives is not acted on.
+const REFUSAL_MAX_AGE: u64 = 60;
+/// How long the watchdog is asked to yield (`watchdog::SLEEP_REQUEST_MAX` caps it).
+const SLEEP_REQUEST_FOR: u64 = 90;
+/// How long to wait for the job block to go before giving up.
+const YIELD_WAIT: Duration = Duration::from_secs(15);
 
 /// What the actor should do on this evaluation.
 #[derive(Debug, Clone, PartialEq)]
@@ -370,15 +402,191 @@ fn instant_ago(age: Duration) -> Instant {
 
 /// `block`-mode sleep inhibitors, except the watchdog's own job block.
 fn blocks(list_inhibitors_json: &str) -> Result<Vec<String>, String> {
+    Ok(sleep_blocks(list_inhibitors_json)?.into_iter().filter(|(who, _)| who != WATCHDOG_WHO).map(|(who, why)| format!("{who}: {why}")).collect())
+}
+
+/// Every `block`-mode sleep inhibitor as (who, why), the watchdog's included.
+fn sleep_blocks(list_inhibitors_json: &str) -> Result<Vec<(String, String)>, String> {
     let reply: Value = serde_json::from_str(list_inhibitors_json).map_err(|error| format!("inhibitor list: {error}"))?;
     let entries = reply["data"][0].as_array().ok_or("inhibitor list has no entries")?;
     Ok(entries
         .iter()
         .filter_map(|entry| {
             let (what, who, why, mode) = (entry[0].as_str()?, entry[1].as_str()?, entry[2].as_str()?, entry[3].as_str()?);
-            (mode == "block" && what.split(':').any(|kind| kind == "sleep") && who != WATCHDOG_WHO).then(|| format!("{who}: {why}"))
+            (mode == "block" && what.split(':').any(|kind| kind == "sleep")).then(|| (who.to_owned(), why.to_owned()))
         })
         .collect())
+}
+
+async fn list_inhibitors() -> Result<String, String> {
+    output("busctl", &["--json=short", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "ListInhibitors"]).await
+}
+
+// ---------------------------------------------------------------- Steam's refused Sleep
+
+/// The wall time (microseconds) of a Steam journal entry, in `journalctl -o json` form, that
+/// reports logind refusing its suspend.
+fn steam_refusal(journal_json_line: &str) -> Option<u64> {
+    let entry: Value = serde_json::from_str(journal_json_line).ok()?;
+    if entry["SYSLOG_IDENTIFIER"].as_str()? != "steam" || !entry["MESSAGE"].as_str()?.contains(STEAM_REFUSAL) {
+        return None;
+    }
+    entry["__REALTIME_TIMESTAMP"].as_str()?.parse().ok()
+}
+
+/// Local timestamps ("YYYY-MM-DD HH:MM:SS") of the sleeps Steam's own idle timer started,
+/// from its power log: `[stamp] Switching to power state: [ k_ESystemPowerState_Sleep ]
+/// reason: 'ComputeNextPowerState: …'`. A Sleep chosen in the menu writes no such line.
+fn steam_idle_sleeps(power_log: &str) -> Vec<&str> {
+    power_log
+        .lines()
+        .filter(|line| line.contains("Switching to power state: [ k_ESystemPowerState_Sleep ]") && line.contains("ComputeNextPowerState"))
+        .filter_map(|line| line.strip_prefix('[')?.get(..19))
+        .collect()
+}
+
+/// Steam's local "YYYY-MM-DD HH:MM:SS" as Unix seconds (this machine's time zone).
+fn local_unix(stamp: &str) -> Option<u64> {
+    let number = |range: std::ops::Range<usize>| stamp.get(range)?.parse::<i32>().ok();
+    let bytes = stamp.as_bytes();
+    if bytes.len() != 19 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b' ' || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    // SAFETY: an all-zero `tm` is valid; mktime reads the fields set below and normalises it.
+    let mut time: libc::tm = unsafe { std::mem::zeroed() };
+    time.tm_year = number(0..4)? - 1900;
+    time.tm_mon = number(5..7)? - 1;
+    time.tm_mday = number(8..10)?;
+    time.tm_hour = number(11..13)?;
+    time.tm_min = number(14..16)?;
+    time.tm_sec = number(17..19)?;
+    time.tm_isdst = -1;
+    // SAFETY: mktime reads and normalises `time` in place.
+    let seconds = unsafe { libc::mktime(&mut time) };
+    u64::try_from(seconds).ok()
+}
+
+/// Whether Steam's idle timer started the sleep refused at `refused_unix`, from the ends of
+/// its power logs.
+fn idle_timer_sleep(power_logs: &[String], refused_unix: u64) -> bool {
+    power_logs.iter().flat_map(|log| steam_idle_sleeps(log)).filter_map(local_unix).any(|at| at <= refused_unix + 1 && refused_unix.saturating_sub(at) <= IDLE_SLEEP_WINDOW)
+}
+
+fn read_tail(path: &std::path::Path, bytes: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(bytes)))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// The ends of Steam's power logs that exist; an error if none can be read.
+fn steam_power_logs() -> Result<Vec<String>, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let logs: Vec<String> = STEAM_POWER_LOGS.iter().filter_map(|relative| read_tail(&PathBuf::from(&home).join(relative), STEAM_POWER_LOG_TAIL).ok()).collect();
+    if logs.is_empty() { Err("Steam's power log (steamui_system.txt) cannot be read".to_owned()) } else { Ok(logs) }
+}
+
+/// Pure: whether Steam's refused Sleep may win over the job block, or why not.
+fn sleep_wins(suspend_enabled: bool, idle_timer: Result<bool, String>, blocks: Result<Vec<(String, String)>, String>) -> Result<(), String> {
+    if !suspend_enabled {
+        return Err("the sleep policy only observes (suspend = false)".to_owned());
+    }
+    match idle_timer {
+        Err(error) => return Err(format!("cannot tell a menu Sleep from Steam's idle timer: {error}")),
+        Ok(true) => return Err("it was Steam's own idle timer, not a Sleep chosen in the menu".to_owned()),
+        Ok(false) => {}
+    }
+    let blocks = blocks.map_err(|error| format!("sleep inhibitors unreadable: {error}"))?;
+    let others: Vec<String> = blocks.iter().filter(|(who, _)| who != WATCHDOG_WHO).map(|(who, why)| format!("{who}: {why}")).collect();
+    if !others.is_empty() {
+        return Err(format!("other sleep blocks: {}", others.join("; ")));
+    }
+    if blocks.is_empty() {
+        return Err("no sleep block is held now, so this was not the job block".to_owned());
+    }
+    Ok(())
+}
+
+/// Follow Steam's journal for logind refusing its suspend. Restarted if journalctl exits.
+async fn follow_steam_refusals(updates: mpsc::Sender<Update>) {
+    loop {
+        let spawned = Command::new("journalctl")
+            .args(["--follow", "--lines=0", "--output=json", "--no-pager", "--quiet", "--grep=BlockedByInhibitorLock", "SYSLOG_IDENTIFIER=steam"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                if let Some(stdout) = child.stdout.take() {
+                    let mut lines = BufReader::new(stdout).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Some(at) = steam_refusal(&line) {
+                            let _ = updates.send(Update::SteamRefused(at)).await;
+                        }
+                    }
+                }
+                let _ = child.kill().await;
+                let _ = updates.send(Update::Note("the watch on Steam's refused suspends stopped; restarting it in 10 s".to_owned())).await;
+            }
+            Err(error) => {
+                let _ = updates.send(Update::Note(format!("cannot watch Steam's refused suspends: journalctl: {error}"))).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+fn clear_sleep_request() {
+    if let Ok(path) = watchdog::sleep_request_path() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => eprintln!("monolithd sleep-policy: sleep request withdrawn"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("monolithd sleep-policy: remove {}: {error}", path.display()),
+        }
+    }
+}
+
+fn write_sleep_request(until_unix: u64, reason: &str) -> Result<(), String> {
+    let path = watchdog::sleep_request_path()?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temporary, watchdog::sleep_request_body(until_unix, reason)).and_then(|()| std::fs::rename(&temporary, &path)).map_err(|error| format!("write {}: {error}", path.display()))
+}
+
+/// Ask the watchdog to yield, wait until no sleep block is left, and suspend. Gives up if
+/// another block appears or the job block stays. Every way out but a suspend withdraws the
+/// request; after a suspend, the wake (or the request's own expiry) does.
+async fn suspend_over_job_block(refused_unix: u64) -> Result<(), String> {
+    let reason = format!("Steam's Sleep at {} was refused by the job block", clock(refused_unix));
+    write_sleep_request(wall_now().as_secs() + SLEEP_REQUEST_FOR, &reason)?;
+    let started = Instant::now();
+    let outcome = loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let blocks = match list_inhibitors().await.and_then(|text| sleep_blocks(&text)) {
+            Ok(blocks) => blocks,
+            Err(error) => break Err(format!("sleep inhibitors unreadable: {error}")),
+        };
+        let others: Vec<String> = blocks.iter().filter(|(who, _)| who != WATCHDOG_WHO).map(|(who, why)| format!("{who}: {why}")).collect();
+        if !others.is_empty() {
+            break Err(format!("another sleep block appeared: {}", others.join("; ")));
+        }
+        if blocks.is_empty() {
+            break Ok(());
+        }
+        if started.elapsed() >= YIELD_WAIT {
+            break Err(format!("the job block was still held after {} s", YIELD_WAIT.as_secs()));
+        }
+    };
+    if let Err(error) = outcome {
+        clear_sleep_request();
+        return Err(error);
+    }
+    eprintln!("monolithd sleep-policy: SUSPENDING for Steam's Sleep ({reason}; the job block yielded after {} ms)", started.elapsed().as_millis());
+    output("systemctl", &["suspend"]).await.map(|_| ()).inspect_err(|_| clear_sleep_request())
 }
 
 async fn output(program: &str, arguments: &[&str]) -> Result<String, String> {
@@ -430,6 +638,8 @@ enum Update {
     Blocks(Vec<String>),
     Wake,
     Note(String),
+    /// logind refused Steam's suspend at this wall time (microseconds).
+    SteamRefused(u64),
 }
 
 /// Follow the input service's activity file. Missing or stale means the service is not
@@ -677,7 +887,10 @@ pub async fn run(arguments: Vec<String>) -> Result<(), String> {
     let (sender, mut updates) = mpsc::channel(256);
     tokio::spawn(follow_input(sender.clone()));
     tokio::spawn(follow_jellyfin(sender.clone()));
+    tokio::spawn(follow_steam_refusals(sender.clone()));
     tokio::spawn(follow_polled(sender));
+    // A request left by an earlier run must not keep the job block down.
+    clear_sleep_request();
     let mut policy = Policy::new(Instant::now());
     let mut evaluate = interval(Duration::from_secs(5));
     evaluate.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -708,8 +921,31 @@ pub async fn run(arguments: Vec<String>) -> Result<(), String> {
                         // The watchdog's resume clears the controller's cue.
                         actor = Actor::default();
                         let _ = controller::call(&json!({ "op": "fault.clear", "id": SUSPEND_WARNING })).await;
+                        clear_sleep_request();
                     }
                     Update::Note(note) => eprintln!("monolithd sleep-policy: {note}"),
+                    Update::SteamRefused(at) => {
+                        let refused = at / 1_000_000;
+                        let age = wall_now().as_secs().saturating_sub(refused);
+                        let verdict = if age > REFUSAL_MAX_AGE {
+                            Err(format!("it was {age} s ago, too old to act on"))
+                        } else {
+                            let idle = steam_power_logs().map(|logs| idle_timer_sleep(&logs, refused));
+                            let blocks = list_inhibitors().await.and_then(|text| sleep_blocks(&text));
+                            sleep_wins(config.suspend, idle, blocks)
+                        };
+                        let outcome = match verdict {
+                            Err(why) => Err(format!("not overriding: {why}")),
+                            Ok(()) => suspend_over_job_block(refused).await.map_err(|error| format!("could not suspend: {error}")),
+                        };
+                        match outcome {
+                            Ok(()) => actor.hold_until = Some(Instant::now() + AFTER_SUSPEND),
+                            Err(why) => eprintln!(
+                                "monolithd sleep-policy: logind refused Steam's suspend at {}; {why}. Steam's picture stays black until a resume (server-config runbooks/steam-suspend.md)",
+                                clock(refused)
+                            ),
+                        }
+                    }
                 }
             }
             _ = reload.tick() => match load_config() {
@@ -823,6 +1059,86 @@ mod tests {
         assert!(config.cue_minutes < config.quiet_minutes);
         assert!(toml::from_str::<SleepConfig>("version = 1\nquiet_minutes = 120\ncue_minutes = 5\nsuspend = true\n").unwrap().suspend);
         assert!(toml::from_str::<SleepConfig>("version = 1\nquiet_minutes = 120\ncue_minutes = 5\nsuspnd = true\n").is_err(), "a typo is rejected");
+    }
+
+    /// This machine's local "YYYY-MM-DD HH:MM:SS" for a Unix time, as Steam writes it.
+    fn local_stamp(unix: u64) -> String {
+        // SAFETY: an all-zero `tm` is a valid value for localtime_r to overwrite.
+        let mut time: libc::tm = unsafe { std::mem::zeroed() };
+        let seconds = unix as libc::time_t;
+        // SAFETY: localtime_r fills `time` from `seconds`.
+        unsafe { libc::localtime_r(&seconds, &mut time) };
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", time.tm_year + 1900, time.tm_mon + 1, time.tm_mday, time.tm_hour, time.tm_min, time.tm_sec)
+    }
+
+    #[test]
+    fn reads_logind_refusing_steams_suspend_from_the_journal() {
+        // The line of 2026-12-07 15:39:44, trimmed to the fields that matter.
+        let refused = r#"{"__REALTIME_TIMESTAMP":"1796675984123456","SYSLOG_IDENTIFIER":"steam","MESSAGE":"Error org.freedesktop.login1.BlockedByInhibitorLock: Operation denied due to active block inhibitor"}"#;
+        assert_eq!(steam_refusal(refused), Some(1796675984123456));
+        assert_eq!(steam_refusal(&refused.replace(r#""steam""#, r#""logger""#)), None, "only Steam's own line counts");
+        assert_eq!(steam_refusal(&refused.replace("BlockedByInhibitorLock", "AccessDenied")), None);
+        assert_eq!(steam_refusal("not json"), None);
+    }
+
+    #[test]
+    fn finds_the_sleeps_steams_idle_timer_started() {
+        // Steam's power log of 2026-12-07 (idle sleeps at 10:05:02 and 13:59:30; the menu's
+        // Sleep at 15:39 and the 15:50 suspend left no Sleep line).
+        let log = "\
+[2026-12-07 10:05:02] Switching to power state: [ k_ESystemPowerState_Sleep ] reason: 'ComputeNextPowerState: active: 3600 < 3600 (k_EACState_Connected)'
+[2026-12-07 10:05:03] Switching to power state: [ k_ESystemPowerState_Normal ] reason: 'ComputeNextPowerState: active: 0 < 3600'
+[2026-12-07 13:59:30] Switching to power state: [ k_ESystemPowerState_Sleep ] reason: 'ComputeNextPowerState: active: 3600 < 3600 (k_EACState_Connected)'
+[2026-12-07 15:39:41] CGamescopeController: YldSetBlurParams: mode:0 radius:0 duration:0
+[2026-12-07 15:50:41] Suspend notification: entering
+[2026-12-07 15:51:22] Switching to power state: [ k_ESystemPowerState_Normal ] reason: 'SystemResumingFromSuspend_t: resumed from sleep'
+";
+        assert_eq!(steam_idle_sleeps(log), vec!["2026-12-07 10:05:02", "2026-12-07 13:59:30"]);
+    }
+
+    #[test]
+    fn steams_local_time_converts_back_to_unix() {
+        for unix in [1796675984, 1796656000, 1800000000] {
+            assert_eq!(local_unix(&local_stamp(unix)), Some(unix));
+        }
+        assert_eq!(local_unix("2026-12-07T15:39:44"), None);
+        assert_eq!(local_unix("2026-12-07 15:39"), None);
+        assert_eq!(local_unix("yesterday at 3"), None);
+    }
+
+    #[test]
+    fn tells_steams_idle_timer_from_a_menu_sleep() {
+        // The idle line comes 2 to 3 s before the refusal (02:25:43 → 02:25:45, 10:05:02 → 10:05:05).
+        let line_at = 1796656000;
+        let log = format!("[{}] Switching to power state: [ k_ESystemPowerState_Sleep ] reason: 'ComputeNextPowerState: active: 3600 < 3600 (k_EACState_Connected)'\n", local_stamp(line_at));
+        let logs = vec![String::new(), log];
+        assert!(idle_timer_sleep(&logs, line_at + 3), "the 10:05 refusal: the timer's");
+        assert!(!idle_timer_sleep(&logs, line_at + IDLE_SLEEP_WINDOW + 1), "a refusal long after an old idle line is a menu Sleep");
+        assert!(!idle_timer_sleep(&logs, line_at - 60), "an idle line after the refusal says nothing about it");
+        assert!(!idle_timer_sleep(&[String::new()], line_at), "no idle line at all: the menu's Sleep (15:39)");
+    }
+
+    #[test]
+    fn steams_sleep_wins_only_over_the_job_block_alone() {
+        let job = (WATCHDOG_WHO.to_owned(), "a job is actively running".to_owned());
+        let manual = ("Monolith-Manual-Suspend-Block".to_owned(), "manual".to_owned());
+        assert_eq!(sleep_wins(true, Ok(false), Ok(vec![job.clone()])), Ok(()), "a menu Sleep refused by the job block alone");
+        assert!(sleep_wins(false, Ok(false), Ok(vec![job.clone()])).unwrap_err().contains("only observes"));
+        assert!(sleep_wins(true, Ok(true), Ok(vec![job.clone()])).unwrap_err().contains("idle timer"), "the idle timer never wins");
+        assert!(sleep_wins(true, Err("gone".into()), Ok(vec![job.clone()])).unwrap_err().contains("cannot tell"), "unknown is not a menu Sleep");
+        assert!(sleep_wins(true, Ok(false), Ok(vec![job.clone(), manual.clone()])).unwrap_err().contains("Monolith-Manual-Suspend-Block"), "another block holds");
+        assert!(sleep_wins(true, Ok(false), Ok(vec![manual])).is_err());
+        assert!(sleep_wins(true, Ok(false), Ok(vec![])).unwrap_err().contains("no sleep block"), "nothing to yield: a stray line suspends nothing");
+        assert!(sleep_wins(true, Ok(false), Err("busctl failed".into())).unwrap_err().contains("unreadable"));
+    }
+
+    #[test]
+    fn lists_every_sleep_block_and_leaves_the_job_block_out_of_the_others() {
+        let list = format!(
+            r#"{{"type":"a(ssssuu)","data":[[["sleep","{WATCHDOG_WHO}","a job is actively running","block",1000,10],["sleep","Monolith-Event-Watchdog-x","x","delay",1000,11],["shutdown:sleep","jellyfin-daily-tasks","Jellyfin daily tasks","block",1000,12],["idle","someone","y","block",1000,13]]]}}"#
+        );
+        assert_eq!(sleep_blocks(&list).unwrap().iter().map(|(who, _)| who.as_str()).collect::<Vec<_>>(), vec![WATCHDOG_WHO, "jellyfin-daily-tasks"]);
+        assert_eq!(blocks(&list).unwrap(), vec!["jellyfin-daily-tasks: Jellyfin daily tasks".to_owned()]);
     }
 
     fn quiet_policy(start: Instant) -> Policy {
