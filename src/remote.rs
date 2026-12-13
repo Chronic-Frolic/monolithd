@@ -9,8 +9,15 @@
 //! It is a drop-in replacement for the Python server it folded in: the same routes, JSON,
 //! and status codes, so the Android shortcuts and the `monolith-remote` script (renamed 2026-09-21 from `monolithctl`, kept as a symlink alias) are unchanged.
 //! `/status` keeps its original keys and adds a `lighting` summary.
+//!
+//! Since 2026-12-13 (owner's go, appliance remote): every device has its own token, so a lost
+//! device is revoked alone, and requests log which device made them. The old single token file
+//! still works, as the device `legacy`. `POST /key/{name}` and `POST /pointer` drive a virtual
+//! keyboard and pointer, with their own allow-list (`remote_input`).
 
+use crate::remote_input::{self, Sink};
 use crate::{controller, gateway};
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -46,7 +53,9 @@ const ACTIONS: [(&str, &[&str]); 7] = [
 ];
 
 struct AppState {
-    token: String,
+    /// (device, token) pairs.
+    tokens: Vec<(String, String)>,
+    input: Arc<dyn Sink>,
     actions: Vec<(String, Vec<String>)>,
     action_delay: Duration,
 }
@@ -54,9 +63,9 @@ struct AppState {
 type Shared = Arc<AppState>;
 
 impl AppState {
-    fn production(token: String) -> Self {
+    fn production(tokens: Vec<(String, String)>) -> Self {
         let actions = ACTIONS.iter().map(|(path, argv)| ((*path).to_owned(), argv.iter().map(|word| (*word).to_owned()).collect())).collect();
-        Self { token, actions, action_delay: ACTION_DELAY }
+        Self { tokens, input: Arc::new(remote_input::Uinput::new()), actions, action_delay: ACTION_DELAY }
     }
 }
 
@@ -81,31 +90,39 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     difference == 0
 }
 
-fn authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+/// The device whose token the request carries. Every token is compared, so the time taken
+/// does not tell which one nearly matched.
+fn authenticated(state: &AppState, headers: &HeaderMap) -> Option<String> {
     let given = headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()).unwrap_or("");
-    constant_time_eq(given.as_bytes(), format!("Bearer {}", state.token).as_bytes())
+    let mut found = None;
+    for (device, token) in &state.tokens {
+        if constant_time_eq(given.as_bytes(), format!("Bearer {token}").as_bytes()) && found.is_none() {
+            found = Some(device.clone());
+        }
+    }
+    found
 }
 
 async fn status(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    if !authenticated(&state, &headers) {
+    if authenticated(&state, &headers).is_none() {
         return unauthorized();
     }
     let (block, lighting) = tokio::join!(manual_block_status(), lighting_status());
     let actions: Vec<&str> = state.actions.iter().map(|(path, _)| path.as_str()).collect();
-    reply(StatusCode::OK, json!({ "status": "ok", "actions": actions, "manual_suspend_block": block, "lighting": lighting, "sleep_policy": sleep_policy_status() }))
+    let keys: Vec<&str> = remote_input::KEYS.iter().map(|(name, _)| *name).collect();
+    reply(StatusCode::OK, json!({ "status": "ok", "actions": actions, "manual_suspend_block": block, "lighting": lighting, "sleep_policy": sleep_policy_status(), "input": { "keys": keys, "pointer": "/pointer" } }))
 }
 
 async fn action(State(state): State<Shared>, Path(name): Path<String>, headers: HeaderMap) -> Response {
     let path = format!("/{name}");
     // An unknown path is a 404 before authentication is even considered.
     let Some((_, argv)) = state.actions.iter().find(|(known, _)| *known == path) else { return not_found().await };
-    if !authenticated(&state, &headers) {
-        return unauthorized();
-    }
+    let Some(device) = authenticated(&state, &headers) else { return unauthorized() };
     let argv = argv.clone();
     let delay = state.action_delay;
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
+        eprintln!("Action {path} requested by {device}");
         execute(&path, &argv).await;
     });
     reply(StatusCode::ACCEPTED, json!({ "accepted": true, "action": name }))
@@ -120,6 +137,49 @@ async fn execute(action: &str, argv: &[String]) {
         }
         Err(error) => eprintln!("{action}: could not run {}: {error}", argv[0]),
     }
+}
+
+async fn send_input(state: &AppState, events: Vec<remote_input::Event>) -> Result<(), String> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let input = state.input.clone();
+    tokio::task::spawn_blocking(move || input.send(&events)).await.map_err(|error| format!("input task: {error}"))?
+}
+
+async fn key(State(state): State<Shared>, Path(name): Path<String>, headers: HeaderMap) -> Response {
+    // Like an unknown action, an unknown key is a 404 before authentication.
+    let Some(code) = remote_input::key_code(&name) else { return not_found().await };
+    if authenticated(&state, &headers).is_none() {
+        return unauthorized();
+    }
+    match send_input(&state, vec![remote_input::Event::Tap(code)]).await {
+        Ok(()) => reply(StatusCode::OK, json!({ "ok": true, "key": name })),
+        Err(error) => input_unavailable(error),
+    }
+}
+
+async fn pointer(State(state): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    if authenticated(&state, &headers).is_none() {
+        return unauthorized();
+    }
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return reply(StatusCode::BAD_REQUEST, json!({ "error": format!("invalid JSON: {error}") })),
+    };
+    let events = match remote_input::pointer_events(&parsed) {
+        Ok(events) => events,
+        Err(error) => return reply(StatusCode::BAD_REQUEST, json!({ "error": error })),
+    };
+    match send_input(&state, events).await {
+        Ok(()) => reply(StatusCode::OK, json!({ "ok": true })),
+        Err(error) => input_unavailable(error),
+    }
+}
+
+fn input_unavailable(error: String) -> Response {
+    eprintln!("Monolith Remote input: {error}");
+    reply(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": format!("input unavailable: {error}") }))
 }
 
 fn property<'a>(output: &'a str, name: &str) -> &'a str {
@@ -296,14 +356,60 @@ fn router(state: Shared) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/{action}", post(action))
+        .route("/key/{name}", post(key))
+        .route("/pointer", post(pointer))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .with_state(state)
 }
 
-fn token_path() -> Result<PathBuf, String> {
+fn config_dir() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".config/monolith-remote/token"))
+    Ok(PathBuf::from(home).join(".config/monolith-remote"))
+}
+
+/// The tokens in `directory`: the old single `token` file as the device `legacy`, then one
+/// file per device in `tokens/`, named after the device (lowercase letters, digits, `-`).
+/// Empty files, hidden files and badly named files are skipped with a note. At least one
+/// token must exist.
+fn load_tokens(directory: &std::path::Path) -> Result<Vec<(String, String)>, String> {
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).map(|text| text.trim().to_owned());
+    let mut tokens = Vec::new();
+    match read(&directory.join("token")) {
+        Ok(token) if !token.is_empty() => tokens.push(("legacy".to_owned(), token)),
+        Ok(_) => eprintln!("Monolith Remote: {} is empty, skipped", directory.join("token").display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("read {}: {error}", directory.join("token").display())),
+    }
+    let devices = directory.join("tokens");
+    let mut names: Vec<String> = match std::fs::read_dir(&devices) {
+        Ok(entries) => entries.filter_map(|entry| entry.ok()).filter_map(|entry| entry.file_name().into_string().ok()).collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("read {}: {error}", devices.display())),
+    };
+    names.sort();
+    for name in names {
+        if name.starts_with('.') {
+            continue;
+        }
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') || name == "legacy" {
+            eprintln!("Monolith Remote: token file {name:?} skipped: device names are lowercase letters, digits and '-', and not 'legacy'");
+            continue;
+        }
+        let token = read(&devices.join(&name)).map_err(|error| format!("read {}: {error}", devices.join(&name).display()))?;
+        if token.is_empty() {
+            eprintln!("Monolith Remote: token file {name:?} is empty, skipped");
+            continue;
+        }
+        if tokens.iter().any(|(_, known)| *known == token) {
+            return Err(format!("token file {name:?} repeats another device's token; give each device its own"));
+        }
+        tokens.push((name, token));
+    }
+    if tokens.is_empty() {
+        return Err(format!("no tokens: neither {} nor any file in {}", directory.join("token").display(), devices.display()));
+    }
+    Ok(tokens)
 }
 
 /// `monolithd remote [PORT]`: serve the API on loopback until stopped.
@@ -312,15 +418,12 @@ pub async fn run(port: Option<String>) -> Result<(), String> {
         None => DEFAULT_PORT,
         Some(text) => text.parse::<u16>().map_err(|_| format!("{text:?} is not a port number"))?,
     };
-    let path = token_path()?;
-    let token = std::fs::read_to_string(&path).map_err(|error| format!("read {}: {error}", path.display()))?.trim().to_owned();
-    if token.is_empty() {
-        return Err(format!("{} is empty", path.display()));
-    }
+    let tokens = load_tokens(&config_dir()?)?;
+    eprintln!("Monolith Remote devices: {}", tokens.iter().map(|(device, _)| device.as_str()).collect::<Vec<_>>().join(", "));
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(address).await.map_err(|error| format!("bind {address}: {error}"))?;
     eprintln!("Monolith Remote listening on {address}");
-    axum::serve(listener, router(Arc::new(AppState::production(token)))).await.map_err(|error| format!("serve: {error}"))
+    axum::serve(listener, router(Arc::new(AppState::production(tokens)))).await.map_err(|error| format!("serve: {error}"))
 }
 
 #[cfg(test)]
@@ -330,14 +433,36 @@ mod tests {
     use tokio::net::TcpStream;
 
     const TOKEN: &str = "test-token-value";
+    const PAD_TOKEN: &str = "pad-token-value";
+
+    /// Records input events instead of creating a device; `fail` makes it refuse.
+    #[derive(Default)]
+    struct Recorder {
+        events: std::sync::Mutex<Vec<remote_input::Event>>,
+        fail: bool,
+    }
+    impl Sink for Recorder {
+        fn send(&self, events: &[remote_input::Event]) -> Result<(), String> {
+            if self.fail {
+                return Err("no device".to_owned());
+            }
+            self.events.lock().unwrap().extend_from_slice(events);
+            Ok(())
+        }
+    }
 
     /// A server whose actions only append their name to a file, so nothing real is ever suspended.
     async fn serve(directory: &std::path::Path, delay: Duration) -> SocketAddr {
+        serve_with(directory, delay, Arc::new(Recorder::default())).await
+    }
+
+    async fn serve_with(directory: &std::path::Path, delay: Duration, input: Arc<dyn Sink>) -> SocketAddr {
         let actions = ACTIONS
             .iter()
             .map(|(path, _)| ((*path).to_owned(), vec!["sh".to_owned(), "-c".to_owned(), format!("echo {path} >> {}", directory.join("ran").display())]))
             .collect();
-        let state = Arc::new(AppState { token: TOKEN.to_owned(), actions, action_delay: delay });
+        let tokens = vec![("legacy".to_owned(), TOKEN.to_owned()), ("pad".to_owned(), PAD_TOKEN.to_owned())];
+        let state = Arc::new(AppState { tokens, input, actions, action_delay: delay });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
@@ -352,9 +477,13 @@ mod tests {
     }
 
     async fn http(address: SocketAddr, method: &str, path: &str, authorization: Option<&str>) -> (u16, Value) {
+        http_body(address, method, path, authorization, "").await
+    }
+
+    async fn http_body(address: SocketAddr, method: &str, path: &str, authorization: Option<&str>, body: &str) -> (u16, Value) {
         let mut stream = TcpStream::connect(address).await.unwrap();
         let header = authorization.map(|value| format!("Authorization: {value}\r\n")).unwrap_or_default();
-        stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: test\r\n{header}Connection: close\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+        stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: test\r\n{header}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         let mut raw = String::new();
         stream.read_to_string(&mut raw).await.unwrap();
         let status = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
@@ -393,7 +522,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_paths_and_wrong_methods_are_404_before_authentication() {
         let address = serve(&scratch("notfound"), Duration::ZERO).await;
-        for (method, path) in [("GET", "/"), ("GET", "/nope"), ("GET", "/suspend"), ("GET", "/health"), ("POST", "/nope"), ("POST", "/status"), ("POST", "/")] {
+        for (method, path) in [("GET", "/"), ("GET", "/nope"), ("GET", "/suspend"), ("GET", "/health"), ("POST", "/nope"), ("POST", "/status"), ("POST", "/"), ("GET", "/key/up"), ("GET", "/pointer"), ("POST", "/key/sysrq"), ("POST", "/key/"), ("POST", "/key/up/down")] {
             assert_eq!(http(address, method, path, None).await, (404, json!({ "error": "not found" })), "{method} {path}");
         }
     }
@@ -453,7 +582,7 @@ mod tests {
 
     #[test]
     fn the_production_allow_list_is_exactly_the_seven_original_actions() {
-        let state = AppState::production("t".to_owned());
+        let state = AppState::production(vec![("legacy".to_owned(), "t".to_owned())]);
         let commands: Vec<String> = state.actions.iter().map(|(path, argv)| format!("{path}: {}", argv.join(" "))).collect();
         assert_eq!(
             commands,
@@ -468,6 +597,73 @@ mod tests {
             ]
         );
         assert_eq!(state.action_delay, Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn each_device_token_works_and_the_request_names_the_device() {
+        let address = serve(&scratch("devices"), Duration::ZERO).await;
+        assert_eq!(http(address, "GET", "/status", Some(&format!("Bearer {PAD_TOKEN}"))).await.0, 200);
+        assert_eq!(http(address, "GET", "/status", Some(&bearer())).await.0, 200, "the old token still works");
+        assert_eq!(http(address, "GET", "/status", Some("Bearer pad-token-valu")).await.0, 401);
+        let state = AppState { tokens: vec![("legacy".into(), "a".into()), ("pad".into(), "b".into())], input: Arc::new(Recorder::default()), actions: vec![], action_delay: Duration::ZERO };
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer b".parse().unwrap());
+        assert_eq!(authenticated(&state, &headers).as_deref(), Some("pad"));
+        headers.insert(header::AUTHORIZATION, "Bearer c".parse().unwrap());
+        assert_eq!(authenticated(&state, &headers), None);
+    }
+
+    #[tokio::test]
+    async fn keys_are_allow_listed_and_need_a_token() {
+        let recorder = Arc::new(Recorder::default());
+        let address = serve_with(&scratch("keys"), Duration::ZERO, recorder.clone()).await;
+        assert_eq!(http(address, "POST", "/key/up", None).await, (401, json!({ "error": "unauthorized" })));
+        assert_eq!(http(address, "POST", "/key/sysrq", Some(&bearer())).await.0, 404);
+        assert!(recorder.events.lock().unwrap().is_empty(), "nothing pressed yet");
+        assert_eq!(http(address, "POST", "/key/up", Some(&format!("Bearer {PAD_TOKEN}"))).await, (200, json!({ "ok": true, "key": "up" })));
+        assert_eq!(http(address, "POST", "/key/playpause", Some(&bearer())).await.0, 200);
+        assert_eq!(*recorder.events.lock().unwrap(), vec![remote_input::Event::Tap(103), remote_input::Event::Tap(164)]);
+        let (code, body) = http(address, "GET", "/status", Some(&bearer())).await;
+        assert_eq!((code, body["input"]["keys"].as_array().map(Vec::len)), (200, Some(remote_input::KEYS.len())));
+    }
+
+    #[tokio::test]
+    async fn pointer_moves_are_checked_clamped_and_need_a_token() {
+        let recorder = Arc::new(Recorder::default());
+        let address = serve_with(&scratch("pointer"), Duration::ZERO, recorder.clone()).await;
+        let pad = format!("Bearer {PAD_TOKEN}");
+        assert_eq!(http_body(address, "POST", "/pointer", None, r#"{"dx":5}"#).await.0, 401);
+        assert_eq!(http_body(address, "POST", "/pointer", Some(&pad), "not json").await.0, 400);
+        assert_eq!(http_body(address, "POST", "/pointer", Some(&pad), r#"{"click":"middle"}"#).await.0, 400);
+        assert!(recorder.events.lock().unwrap().is_empty());
+        assert_eq!(http_body(address, "POST", "/pointer", Some(&pad), r#"{"dx":9000,"dy":-3,"click":"left"}"#).await, (200, json!({ "ok": true })));
+        assert_eq!(*recorder.events.lock().unwrap(), vec![remote_input::Event::Move { dx: 400, dy: -3 }, remote_input::Event::Tap(remote_input::BTN_LEFT)]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_input_device_is_a_503_not_a_crash() {
+        let address = serve_with(&scratch("noinput"), Duration::ZERO, Arc::new(Recorder { fail: true, ..Default::default() })).await;
+        let (code, body) = http(address, "POST", "/key/enter", Some(&bearer())).await;
+        assert_eq!(code, 503);
+        assert!(body["error"].as_str().unwrap().contains("no device"), "{body}");
+        assert_eq!(http(address, "GET", "/status", Some(&bearer())).await.0, 200, "the rest of the API still works");
+    }
+
+    #[test]
+    fn tokens_load_from_the_old_file_and_one_file_per_device() {
+        let directory = scratch("tokens");
+        assert!(load_tokens(&directory).unwrap_err().contains("no tokens"));
+        std::fs::write(directory.join("token"), "old\n").unwrap();
+        std::fs::create_dir(directory.join("tokens")).unwrap();
+        for (name, token) in [("pw4", "k1\n"), ("tablet-2", " k2 "), (".hidden", "k3"), ("Bad Name", "k4"), ("legacy", "k5"), ("empty", "")] {
+            std::fs::write(directory.join("tokens").join(name), token).unwrap();
+        }
+        assert_eq!(load_tokens(&directory).unwrap(), vec![("legacy".to_owned(), "old".to_owned()), ("pw4".to_owned(), "k1".to_owned()), ("tablet-2".to_owned(), "k2".to_owned())]);
+        std::fs::write(directory.join("tokens").join("copy"), "k1").unwrap();
+        assert!(load_tokens(&directory).unwrap_err().contains("repeats"), "a shared token is refused");
+        std::fs::remove_file(directory.join("tokens").join("copy")).unwrap();
+        std::fs::remove_file(directory.join("token")).unwrap();
+        assert_eq!(load_tokens(&directory).unwrap().len(), 2, "device files alone are enough");
     }
 
     #[test]

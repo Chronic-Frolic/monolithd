@@ -10,6 +10,7 @@ mod qbittorrent;
 mod qlc;
 mod registry;
 mod remote;
+mod remote_input;
 mod reporter;
 mod reporters;
 mod openrgb;
