@@ -63,6 +63,8 @@ struct AppState {
     app: Probe<remote_input::App>,
     /// Toggle the system mute.
     mute: Probe<Result<(), String>>,
+    /// Seek the playing media player by microseconds; returns its bus name.
+    seek: fn(i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>,
     actions: Vec<(String, Vec<String>)>,
     action_delay: Duration,
 }
@@ -73,7 +75,7 @@ type Probe<T> = fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 impl AppState {
     fn production(tokens: Vec<(String, String)>) -> Self {
         let actions = ACTIONS.iter().map(|(path, argv)| ((*path).to_owned(), argv.iter().map(|word| (*word).to_owned()).collect())).collect();
-        Self { tokens, input: Arc::new(remote_input::Uinput::new()), layout: || Box::pin(layout_is_international()), app: || Box::pin(media_app()), mute: || Box::pin(toggle_mute()), actions, action_delay: ACTION_DELAY }
+        Self { tokens, input: Arc::new(remote_input::Uinput::new()), layout: || Box::pin(layout_is_international()), app: || Box::pin(media_app()), mute: || Box::pin(toggle_mute()), seek: |offset| Box::pin(mpris_seek(offset)), actions, action_delay: ACTION_DELAY }
     }
 }
 
@@ -177,6 +179,43 @@ async fn toggle_mute() -> Result<(), String> {
     }
 }
 
+/// How far the skip buttons seek where there are no seek keys.
+const SEEK_STEP_US: i64 = 10_000_000;
+
+async fn busctl(args: &[&str]) -> Result<String, String> {
+    let run = Command::new("busctl").arg("--user").args(args).stdin(Stdio::null()).output();
+    match timeout(Duration::from_secs(3), run).await {
+        Ok(Ok(output)) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        Ok(Ok(output)) => Err(format!("busctl: {}", String::from_utf8_lossy(&output.stderr).trim())),
+        Ok(Err(error)) => Err(format!("busctl: {error}")),
+        Err(_) => Err("busctl: timed out".to_owned()),
+    }
+}
+
+/// MPRIS player names in `busctl --user list --no-legend` output.
+fn mpris_names(listing: &str) -> Vec<String> {
+    listing.lines().filter_map(|line| line.split_whitespace().next()).filter(|name| name.starts_with("org.mpris.MediaPlayer2.")).map(str::to_owned).collect()
+}
+
+/// The player to seek: the first one playing, else the first one paused.
+fn pick_player(players: &[(String, String)]) -> Option<String> {
+    let first = |wanted: &str| players.iter().find(|(_, status)| status.contains(wanted)).map(|(name, _)| name.clone());
+    first("\"Playing\"").or_else(|| first("\"Paused\""))
+}
+
+/// Seek the playing media player through MPRIS (the system media-player interface; Chromium
+/// apps such as DeckTube and VacuumTube offer it, `CanSeek` true, checked 2026-12-13).
+async fn mpris_seek(offset_us: i64) -> Result<String, String> {
+    let mut players = Vec::new();
+    for name in mpris_names(&busctl(&["list", "--no-pager", "--no-legend"]).await?) {
+        let status = busctl(&["get-property", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "PlaybackStatus"]).await.unwrap_or_default();
+        players.push((name, status));
+    }
+    let Some(name) = pick_player(&players) else { return Err("no media player is playing".to_owned()) };
+    busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Seek", "x", &offset_us.to_string()]).await?;
+    Ok(name)
+}
+
 async fn key(State(state): State<Shared>, Path(name): Path<String>, headers: HeaderMap) -> Response {
     // Like an unknown action, an unknown key is a 404 before authentication.
     let code = remote_input::key_code(&name);
@@ -205,6 +244,13 @@ async fn key(State(state): State<Shared>, Path(name): Path<String>, headers: Hea
             Ok(()) => reply(StatusCode::OK, json!({ "ok": true, "key": name, "app": app.name() })),
             Err(error) => input_unavailable(error),
         },
+        None if name == "seekforward" || name == "seekback" => {
+            let offset = if name == "seekforward" { SEEK_STEP_US } else { -SEEK_STEP_US };
+            match (state.seek)(offset).await {
+                Ok(player) => reply(StatusCode::OK, json!({ "ok": true, "key": name, "app": app.name(), "player": player })),
+                Err(error) => reply(StatusCode::OK, json!({ "ok": true, "key": name, "app": app.name(), "sent": false, "error": error })),
+            }
+        }
         None => reply(StatusCode::OK, json!({ "ok": true, "key": name, "app": app.name(), "sent": false })),
     }
 }
@@ -544,7 +590,7 @@ mod tests {
             .map(|(path, _)| ((*path).to_owned(), vec!["sh".to_owned(), "-c".to_owned(), format!("echo {path} >> {}", directory.join("ran").display())]))
             .collect();
         let tokens = vec![("legacy".to_owned(), TOKEN.to_owned()), ("pad".to_owned(), PAD_TOKEN.to_owned())];
-        let state = Arc::new(AppState { tokens, input, layout: || Box::pin(async { true }), app: || Box::pin(async { remote_input::App::Jellyfin }), mute: || Box::pin(async { Ok(()) }), actions, action_delay: delay });
+        let state = Arc::new(AppState { tokens, input, layout: || Box::pin(async { true }), app: || Box::pin(async { remote_input::App::Jellyfin }), mute: || Box::pin(async { Ok(()) }), seek: |_| Box::pin(async { Ok("org.mpris.MediaPlayer2.test".to_owned()) }), actions, action_delay: delay });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
@@ -687,7 +733,7 @@ mod tests {
         assert_eq!(http(address, "GET", "/status", Some(&format!("Bearer {PAD_TOKEN}"))).await.0, 200);
         assert_eq!(http(address, "GET", "/status", Some(&bearer())).await.0, 200, "the old token still works");
         assert_eq!(http(address, "GET", "/status", Some("Bearer pad-token-valu")).await.0, 401);
-        let state = AppState { tokens: vec![("legacy".into(), "a".into()), ("pad".into(), "b".into())], input: Arc::new(Recorder::default()), layout: || Box::pin(async { true }), app: || Box::pin(async { remote_input::App::Jellyfin }), mute: || Box::pin(async { Ok(()) }), actions: vec![], action_delay: Duration::ZERO };
+        let state = AppState { tokens: vec![("legacy".into(), "a".into()), ("pad".into(), "b".into())], input: Arc::new(Recorder::default()), layout: || Box::pin(async { true }), app: || Box::pin(async { remote_input::App::Jellyfin }), mute: || Box::pin(async { Ok(()) }), seek: |_| Box::pin(async { Ok("org.mpris.MediaPlayer2.test".to_owned()) }), actions: vec![], action_delay: Duration::ZERO };
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer b".parse().unwrap());
         assert_eq!(authenticated(&state, &headers).as_deref(), Some("pad"));
@@ -738,9 +784,19 @@ mod tests {
         assert_eq!(http(address, "POST", "/key/mute", None).await.0, 401);
         assert_eq!(http(address, "POST", "/key/mute", Some(&pad)).await, (200, json!({ "ok": true, "key": "mute" })));
         assert!(recorder.events.lock().unwrap().is_empty(), "mute is a system mute, not a key press");
-        assert_eq!(http(address, "POST", "/key/quickaccess", Some(&pad)).await, (200, json!({ "ok": true, "key": "quickaccess", "app": "other" })));
+        assert_eq!(http(address, "POST", "/key/quickaccess", Some(&pad)).await, (200, json!({ "ok": true, "key": "quickaccess", "app": "this app" })));
         let expected = remote_input::combo("quickaccess", remote_input::App::Any).flatten().unwrap();
         assert_eq!(*recorder.events.lock().unwrap(), vec![remote_input::Event::Chord(expected)]);
+    }
+
+    #[test]
+    fn the_seek_goes_to_the_playing_player() {
+        let listing = ":1.2 2478 mpris-proxy\norg.mpris.MediaPlayer2.chromium.instance2183760 2183760 decktube\norg.freedesktop.Notifications 99 x\n";
+        assert_eq!(mpris_names(listing), ["org.mpris.MediaPlayer2.chromium.instance2183760"]);
+        let players = vec![("a".to_owned(), "s \"Paused\"".to_owned()), ("b".to_owned(), "s \"Playing\"".to_owned()), ("c".to_owned(), String::new())];
+        assert_eq!(pick_player(&players).as_deref(), Some("b"));
+        assert_eq!(pick_player(&players[..1]).as_deref(), Some("a"));
+        assert_eq!(pick_player(&players[2..]), None, "stopped or unknown players are left alone");
     }
 
     #[tokio::test]

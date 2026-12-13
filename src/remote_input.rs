@@ -122,11 +122,12 @@ const fn ctrl_shift(code: u16) -> Combo {
     Combo { code, ctrl: true, shift: true }
 }
 
-/// The media app in front, told apart by the running Flatpak (`flatpak ps`). `Any` is the row
-/// that applies whatever is in front.
+/// The app in front, as far as keys go: Jellyfin Desktop (running Flatpak, `flatpak ps`) or
+/// anything else. `Any` rows apply to every app. YouTube needs no rows: its TV interface
+/// (VacuumTube, DeckTube) has no seek or chapter keys, so seeking there goes through the
+/// system media-player interface instead (Monolith Remote, `mpris_seek`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum App {
-    YouTube,
     Jellyfin,
     Any,
 }
@@ -134,24 +135,17 @@ pub enum App {
 impl App {
     pub fn name(self) -> &'static str {
         match self {
-            App::YouTube => "youtube",
             App::Jellyfin => "jellyfin",
-            App::Any => "other",
+            App::Any => "this app",
         }
     }
 }
 
-/// Flatpak application IDs of the media apps (owner's White Monolith, 2026-12-13).
-pub const APPS: [(&str, App); 2] = [("rocks.shy.VacuumTube", App::YouTube), ("org.jellyfin.JellyfinDesktop", App::Jellyfin)];
+const JELLYFIN_FLATPAK: &str = "org.jellyfin.JellyfinDesktop";
 
-/// The app from `flatpak ps --columns=application` output: exactly one known media app running,
-/// else `Any` (none, or both on the desktop, where the front one can't be told).
+/// The app from `flatpak ps --columns=application` output.
 pub fn app_from_flatpaks(listing: &str) -> App {
-    let running: Vec<App> = APPS.iter().filter(|(id, _)| listing.lines().any(|line| line.trim() == *id)).map(|(_, app)| *app).collect();
-    match running.as_slice() {
-        [one] => *one,
-        _ => App::Any,
-    }
+    if listing.lines().any(|line| line.trim() == JELLYFIN_FLATPAK) { App::Jellyfin } else { App::Any }
 }
 
 const TAB: u16 = 15;
@@ -167,16 +161,15 @@ pub const COMBOS: &[(&str, App, Combo)] = &[
     //   video/index.js @4e5fd39, lines 1330-1435) has J / L = rewind / fast-forward (10 s / 30 s by
     //   default), Shift+P / Shift+N = previous / next item, PageDown / PageUp = previous / next
     //   chapter. Its media next/previous keys mean chapters there, hence Shift+N/P for items.
-    // - VacuumTube (YouTube's TV interface): F2 / F3 seek back / forward, per its maintainer
-    //   (shy1132/VacuumTube#151); no chapter keys (#264). Next/previous: the media keys.
+    // - YouTube's TV interface (VacuumTube, DeckTube): no seek or chapter keys at all; Left/Right
+    //   only open the progress bar (VacuumTube PR #265, unmerged, would add direct seeking).
+    //   F2/F3 from the maintainer's list (#151) did nothing on the owner's TV (2026-12-13).
     ("next", App::Any, plain(KEY_NEXTSONG)),
     ("next", App::Jellyfin, shifted(KEY_N)),
     ("previous", App::Any, plain(KEY_PREVIOUSSONG)),
     ("previous", App::Jellyfin, shifted(KEY_P)),
     ("seekforward", App::Jellyfin, plain(KEY_L)),
-    ("seekforward", App::YouTube, plain(KEY_F3)),
     ("seekback", App::Jellyfin, plain(KEY_J)),
-    ("seekback", App::YouTube, plain(KEY_F2)),
     ("chapternext", App::Jellyfin, plain(KEY_PAGEUP)),
     ("chapterprev", App::Jellyfin, plain(KEY_PAGEDOWN)),
 ];
@@ -186,8 +179,6 @@ const KEY_N: u16 = 49;
 const KEY_P: u16 = 25;
 const KEY_J: u16 = 36;
 const KEY_L: u16 = 38;
-const KEY_F2: u16 = 60;
-const KEY_F3: u16 = 61;
 const KEY_PAGEUP: u16 = 104;
 const KEY_PAGEDOWN: u16 = 109;
 
@@ -543,7 +534,7 @@ mod tests {
 
     #[test]
     fn steam_menus_are_the_same_everywhere() {
-        for app in [App::YouTube, App::Jellyfin, App::Any] {
+        for app in [App::Jellyfin, App::Any] {
             assert_eq!(combo("steam", app), Some(Some(shifted(TAB))));
             assert_eq!(combo("quickaccess", app), Some(Some(ctrl_shift(TAB))));
         }
@@ -555,13 +546,12 @@ mod tests {
     #[test]
     fn media_keys_follow_the_app_in_front() {
         assert_eq!(combo("next", App::Jellyfin), Some(Some(shifted(KEY_N))));
-        assert_eq!(combo("next", App::YouTube), Some(Some(plain(KEY_NEXTSONG))));
+        assert_eq!(combo("next", App::Any), Some(Some(plain(KEY_NEXTSONG))));
         assert_eq!(combo("previous", App::Any), Some(Some(plain(KEY_PREVIOUSSONG))));
         assert_eq!(combo("seekforward", App::Jellyfin), Some(Some(plain(KEY_L))));
-        assert_eq!(combo("seekback", App::YouTube), Some(Some(plain(KEY_F2))));
-        assert_eq!(combo("seekforward", App::Any), Some(None), "unknown app: nothing rather than a guess");
+        assert_eq!(combo("seekforward", App::Any), Some(None), "elsewhere seeking is a media-player seek, not a key");
         assert_eq!(combo("chapternext", App::Jellyfin), Some(Some(plain(KEY_PAGEUP))));
-        assert_eq!(combo("chapterprev", App::YouTube), Some(None), "YouTube TV has no chapter key");
+        assert_eq!(combo("chapterprev", App::Any), Some(None), "YouTube TV has no chapter key");
         assert!(combo_is_per_app("next") && combo_is_per_app("seekback") && !combo_is_per_app("quickaccess"));
         assert!(COMBOS.iter().all(|(_, _, combo)| !combo.ctrl || combo.code == TAB), "Ctrl only for the Steam menus");
     }
@@ -569,10 +559,9 @@ mod tests {
     #[test]
     fn the_app_comes_from_the_running_flatpaks() {
         assert_eq!(app_from_flatpaks("org.jellyfin.JellyfinDesktop\norg.jellyfin.JellyfinDesktop\n"), App::Jellyfin);
-        assert_eq!(app_from_flatpaks("rocks.shy.VacuumTube\norg.mozilla.firefox\n"), App::YouTube);
-        assert_eq!(app_from_flatpaks("rocks.shy.VacuumTube\norg.jellyfin.JellyfinDesktop\n"), App::Any, "both: can't tell which is in front");
+        assert_eq!(app_from_flatpaks("rocks.shy.VacuumTube\norg.mozilla.firefox\n"), App::Any);
         assert_eq!(app_from_flatpaks(""), App::Any);
-        assert_eq!(app_from_flatpaks("rocks.shy.VacuumTubeX\n"), App::Any, "exact IDs only");
+        assert_eq!(app_from_flatpaks("org.jellyfin.JellyfinDesktopX\n"), App::Any, "exact IDs only");
     }
 
     #[test]
