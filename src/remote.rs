@@ -13,7 +13,8 @@
 //! Since 2026-12-13 (owner's go, appliance remote): every device has its own token, so a lost
 //! device is revoked alone, and requests log which device made them. The old single token file
 //! still works, as the device `legacy`. `POST /key/{name}` and `POST /pointer` drive a virtual
-//! keyboard and pointer, with their own allow-list (`remote_input`).
+//! keyboard and pointer, with their own allow-list (`remote_input`). `POST /text` types up to
+//! 200 characters, without Ctrl/Alt/Super (owner, 2026-12-13: search in YouTube and Jellyfin).
 
 use crate::remote_input::{self, Sink};
 use crate::{controller, gateway};
@@ -56,6 +57,8 @@ struct AppState {
     /// (device, token) pairs.
     tokens: Vec<(String, String)>,
     input: Arc<dyn Sink>,
+    /// Whether to type for US-International; a function so tests can fix it.
+    layout: fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
     actions: Vec<(String, Vec<String>)>,
     action_delay: Duration,
 }
@@ -65,7 +68,7 @@ type Shared = Arc<AppState>;
 impl AppState {
     fn production(tokens: Vec<(String, String)>) -> Self {
         let actions = ACTIONS.iter().map(|(path, argv)| ((*path).to_owned(), argv.iter().map(|word| (*word).to_owned()).collect())).collect();
-        Self { tokens, input: Arc::new(remote_input::Uinput::new()), actions, action_delay: ACTION_DELAY }
+        Self { tokens, input: Arc::new(remote_input::Uinput::new()), layout: || Box::pin(layout_is_international()), actions, action_delay: ACTION_DELAY }
     }
 }
 
@@ -110,7 +113,7 @@ async fn status(State(state): State<Shared>, headers: HeaderMap) -> Response {
     let (block, lighting) = tokio::join!(manual_block_status(), lighting_status());
     let actions: Vec<&str> = state.actions.iter().map(|(path, _)| path.as_str()).collect();
     let keys: Vec<&str> = remote_input::KEYS.iter().map(|(name, _)| *name).collect();
-    reply(StatusCode::OK, json!({ "status": "ok", "actions": actions, "manual_suspend_block": block, "lighting": lighting, "sleep_policy": sleep_policy_status(), "input": { "keys": keys, "pointer": "/pointer" } }))
+    reply(StatusCode::OK, json!({ "status": "ok", "actions": actions, "manual_suspend_block": block, "lighting": lighting, "sleep_policy": sleep_policy_status(), "input": { "keys": keys, "pointer": "/pointer", "text": "/text" } }))
 }
 
 async fn action(State(state): State<Shared>, Path(name): Path<String>, headers: HeaderMap) -> Response {
@@ -173,6 +176,37 @@ async fn pointer(State(state): State<Shared>, headers: HeaderMap, body: Bytes) -
     };
     match send_input(&state, events).await {
         Ok(()) => reply(StatusCode::OK, json!({ "ok": true })),
+        Err(error) => input_unavailable(error),
+    }
+}
+
+/// Gaming Mode runs gamescope, taken to be plain US; the desktop is US-International.
+async fn layout_is_international() -> bool {
+    match Command::new("pgrep").args(["-x", "gamescope-wl"]).stdin(Stdio::null()).output().await {
+        Ok(output) => !output.status.success(),
+        Err(_) => true,
+    }
+}
+
+async fn text(State(state): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(device) = authenticated(&state, &headers) else { return unauthorized() };
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => return reply(StatusCode::BAD_REQUEST, json!({ "error": format!("invalid JSON: {error}") })),
+    };
+    let Some(fields) = parsed.as_object() else { return reply(StatusCode::BAD_REQUEST, json!({ "error": "body must be a JSON object" })) };
+    if fields.keys().any(|key| key != "text") {
+        return reply(StatusCode::BAD_REQUEST, json!({ "error": "only the field \"text\" is allowed" }));
+    }
+    let Some(typed) = fields.get("text").and_then(Value::as_str) else { return reply(StatusCode::BAD_REQUEST, json!({ "error": "text must be a string" })) };
+    if typed.chars().count() > remote_input::MAX_TEXT {
+        return reply(StatusCode::BAD_REQUEST, json!({ "error": format!("text is longer than {} characters", remote_input::MAX_TEXT) }));
+    }
+    let intl = (state.layout)().await;
+    let (events, skipped) = remote_input::text_events(typed, intl);
+    eprintln!("Text from {device}: {} characters, {skipped} skipped, layout {}", typed.chars().count(), if intl { "us-intl" } else { "us" });
+    match send_input(&state, events).await {
+        Ok(()) => reply(StatusCode::OK, json!({ "ok": true, "typed": typed.chars().count() - skipped, "skipped": skipped })),
         Err(error) => input_unavailable(error),
     }
 }
@@ -358,6 +392,7 @@ fn router(state: Shared) -> Router {
         .route("/{action}", post(action))
         .route("/key/{name}", post(key))
         .route("/pointer", post(pointer))
+        .route("/text", post(text))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .with_state(state)
@@ -462,7 +497,7 @@ mod tests {
             .map(|(path, _)| ((*path).to_owned(), vec!["sh".to_owned(), "-c".to_owned(), format!("echo {path} >> {}", directory.join("ran").display())]))
             .collect();
         let tokens = vec![("legacy".to_owned(), TOKEN.to_owned()), ("pad".to_owned(), PAD_TOKEN.to_owned())];
-        let state = Arc::new(AppState { tokens, input, actions, action_delay: delay });
+        let state = Arc::new(AppState { tokens, input, layout: || Box::pin(async { true }), actions, action_delay: delay });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
@@ -605,7 +640,7 @@ mod tests {
         assert_eq!(http(address, "GET", "/status", Some(&format!("Bearer {PAD_TOKEN}"))).await.0, 200);
         assert_eq!(http(address, "GET", "/status", Some(&bearer())).await.0, 200, "the old token still works");
         assert_eq!(http(address, "GET", "/status", Some("Bearer pad-token-valu")).await.0, 401);
-        let state = AppState { tokens: vec![("legacy".into(), "a".into()), ("pad".into(), "b".into())], input: Arc::new(Recorder::default()), actions: vec![], action_delay: Duration::ZERO };
+        let state = AppState { tokens: vec![("legacy".into(), "a".into()), ("pad".into(), "b".into())], input: Arc::new(Recorder::default()), layout: || Box::pin(async { true }), actions: vec![], action_delay: Duration::ZERO };
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer b".parse().unwrap());
         assert_eq!(authenticated(&state, &headers).as_deref(), Some("pad"));
@@ -625,6 +660,7 @@ mod tests {
         assert_eq!(*recorder.events.lock().unwrap(), vec![remote_input::Event::Tap(103), remote_input::Event::Tap(164)]);
         let (code, body) = http(address, "GET", "/status", Some(&bearer())).await;
         assert_eq!((code, body["input"]["keys"].as_array().map(Vec::len)), (200, Some(remote_input::KEYS.len())));
+        assert_eq!(body["input"]["text"], "/text");
     }
 
     #[tokio::test]
@@ -638,6 +674,21 @@ mod tests {
         assert!(recorder.events.lock().unwrap().is_empty());
         assert_eq!(http_body(address, "POST", "/pointer", Some(&pad), r#"{"dx":9000,"dy":-3,"click":"left"}"#).await, (200, json!({ "ok": true })));
         assert_eq!(*recorder.events.lock().unwrap(), vec![remote_input::Event::Move { dx: 400, dy: -3 }, remote_input::Event::Tap(remote_input::BTN_LEFT)]);
+    }
+
+    #[tokio::test]
+    async fn text_is_typed_capped_and_needs_a_token() {
+        let recorder = Arc::new(Recorder::default());
+        let address = serve_with(&scratch("text"), Duration::ZERO, recorder.clone()).await;
+        let pad = format!("Bearer {PAD_TOKEN}");
+        assert_eq!(http_body(address, "POST", "/text", None, r#"{"text":"hi"}"#).await.0, 401);
+        assert_eq!(http_body(address, "POST", "/text", Some(&pad), r#"{"text":"hi","enter":true}"#).await.0, 400, "unknown fields are refused");
+        assert_eq!(http_body(address, "POST", "/text", Some(&pad), r#"{"text":5}"#).await.0, 400);
+        let long = format!(r#"{{"text":"{}"}}"#, "a".repeat(remote_input::MAX_TEXT + 1));
+        assert_eq!(http_body(address, "POST", "/text", Some(&pad), &long).await.0, 400);
+        assert!(recorder.events.lock().unwrap().is_empty());
+        assert_eq!(http_body(address, "POST", "/text", Some(&pad), r#"{"text":"canción 日"}"#).await, (200, json!({ "ok": true, "typed": 8, "skipped": 1 })));
+        assert_eq!(recorder.events.lock().unwrap().len(), 9, "the test layout is US-International: ó is two presses");
     }
 
     #[tokio::test]
