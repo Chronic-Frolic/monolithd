@@ -182,7 +182,7 @@ async fn toggle_mute() -> Result<(), String> {
 /// How far the skip buttons seek where there are no seek keys.
 const SEEK_STEP_US: i64 = 10_000_000;
 
-async fn busctl(args: &[&str]) -> Result<String, String> {
+async fn busctl<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<String, String> {
     let run = Command::new("busctl").arg("--user").args(args).stdin(Stdio::null()).output();
     match timeout(Duration::from_secs(3), run).await {
         Ok(Ok(output)) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
@@ -212,8 +212,14 @@ async fn mpris_seek(offset_us: i64) -> Result<String, String> {
         players.push((name, status));
     }
     let Some(name) = pick_player(&players) else { return Err("no media player is playing".to_owned()) };
-    busctl(&["call", &name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Seek", "x", &offset_us.to_string()]).await?;
+    busctl(&seek_args(&name, offset_us)).await?;
     Ok(name)
+}
+
+/// busctl's arguments for an MPRIS seek. The `--` matters: without it busctl reads a negative
+/// offset ("-10000000") as an option and refuses, which broke skip back (owner, 2026-12-13).
+fn seek_args(name: &str, offset_us: i64) -> Vec<String> {
+    ["call", "--", name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Seek", "x"].iter().map(|arg| (*arg).to_owned()).chain([offset_us.to_string()]).collect()
 }
 
 async fn key(State(state): State<Shared>, Path(name): Path<String>, headers: HeaderMap) -> Response {
@@ -787,6 +793,14 @@ mod tests {
         assert_eq!(http(address, "POST", "/key/quickaccess", Some(&pad)).await, (200, json!({ "ok": true, "key": "quickaccess", "app": "this app" })));
         let expected = remote_input::combo("quickaccess", remote_input::App::Any).flatten().unwrap();
         assert_eq!(*recorder.events.lock().unwrap(), vec![remote_input::Event::Chord(expected)]);
+    }
+
+    #[test]
+    fn a_backward_seek_is_not_read_as_an_option() {
+        let args = seek_args("org.mpris.MediaPlayer2.x", -10_000_000);
+        let dashes = args.iter().position(|arg| arg == "--").expect("-- present");
+        let offset = args.iter().position(|arg| arg == "-10000000").expect("offset present");
+        assert!(dashes < offset && args[0] == "call");
     }
 
     #[test]
