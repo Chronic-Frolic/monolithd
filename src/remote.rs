@@ -58,17 +58,22 @@ struct AppState {
     tokens: Vec<(String, String)>,
     input: Arc<dyn Sink>,
     /// Whether to type for US-International; a function so tests can fix it.
-    layout: fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
+    layout: Probe<bool>,
+    /// The media app in front, for per-app keys (seek, chapters).
+    app: Probe<remote_input::App>,
+    /// Toggle the system mute.
+    mute: Probe<Result<(), String>>,
     actions: Vec<(String, Vec<String>)>,
     action_delay: Duration,
 }
 
 type Shared = Arc<AppState>;
+type Probe<T> = fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
 impl AppState {
     fn production(tokens: Vec<(String, String)>) -> Self {
         let actions = ACTIONS.iter().map(|(path, argv)| ((*path).to_owned(), argv.iter().map(|word| (*word).to_owned()).collect())).collect();
-        Self { tokens, input: Arc::new(remote_input::Uinput::new()), layout: || Box::pin(layout_is_international()), actions, action_delay: ACTION_DELAY }
+        Self { tokens, input: Arc::new(remote_input::Uinput::new()), layout: || Box::pin(layout_is_international()), app: || Box::pin(media_app()), mute: || Box::pin(toggle_mute()), actions, action_delay: ACTION_DELAY }
     }
 }
 
@@ -112,7 +117,9 @@ async fn status(State(state): State<Shared>, headers: HeaderMap) -> Response {
     }
     let (block, lighting) = tokio::join!(manual_block_status(), lighting_status());
     let actions: Vec<&str> = state.actions.iter().map(|(path, _)| path.as_str()).collect();
-    let keys: Vec<&str> = remote_input::KEYS.iter().map(|(name, _)| *name).collect();
+    let mut keys: Vec<&str> = remote_input::KEYS.iter().map(|(name, _)| *name).collect();
+    keys.push("mute");
+    keys.extend(remote_input::combo_names());
     reply(StatusCode::OK, json!({ "status": "ok", "actions": actions, "manual_suspend_block": block, "lighting": lighting, "sleep_policy": sleep_policy_status(), "input": { "keys": keys, "pointer": "/pointer", "text": "/text" } }))
 }
 
@@ -150,15 +157,55 @@ async fn send_input(state: &AppState, events: Vec<remote_input::Event>) -> Resul
     tokio::task::spawn_blocking(move || input.send(&events)).await.map_err(|error| format!("input task: {error}"))?
 }
 
+/// The media app from the running Flatpaks; `Any` when that can't be told.
+async fn media_app() -> remote_input::App {
+    let run = Command::new("flatpak").args(["ps", "--columns=application"]).stdin(Stdio::null()).output();
+    match timeout(Duration::from_secs(3), run).await {
+        Ok(Ok(output)) if output.status.success() => remote_input::app_from_flatpaks(&String::from_utf8_lossy(&output.stdout)),
+        _ => remote_input::App::Any,
+    }
+}
+
+/// Toggle mute on the default output (the TV in Gaming Mode).
+async fn toggle_mute() -> Result<(), String> {
+    let run = Command::new("wpctl").args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]).stdin(Stdio::null()).output();
+    match timeout(Duration::from_secs(3), run).await {
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => Err(format!("wpctl: {}", String::from_utf8_lossy(&output.stderr).trim())),
+        Ok(Err(error)) => Err(format!("wpctl: {error}")),
+        Err(_) => Err("wpctl: timed out".to_owned()),
+    }
+}
+
 async fn key(State(state): State<Shared>, Path(name): Path<String>, headers: HeaderMap) -> Response {
     // Like an unknown action, an unknown key is a 404 before authentication.
-    let Some(code) = remote_input::key_code(&name) else { return not_found().await };
+    let code = remote_input::key_code(&name);
+    let is_combo = remote_input::combo(&name, remote_input::App::Any).is_some();
+    if code.is_none() && !is_combo && name != "mute" {
+        return not_found().await;
+    }
     if authenticated(&state, &headers).is_none() {
         return unauthorized();
     }
-    match send_input(&state, vec![remote_input::Event::Tap(code)]).await {
-        Ok(()) => reply(StatusCode::OK, json!({ "ok": true, "key": name })),
-        Err(error) => input_unavailable(error),
+    if name == "mute" {
+        return match (state.mute)().await {
+            Ok(()) => reply(StatusCode::OK, json!({ "ok": true, "key": name })),
+            Err(error) => input_unavailable(error),
+        };
+    }
+    if let Some(code) = code {
+        return match send_input(&state, vec![remote_input::Event::Tap(code)]).await {
+            Ok(()) => reply(StatusCode::OK, json!({ "ok": true, "key": name })),
+            Err(error) => input_unavailable(error),
+        };
+    }
+    let app = if remote_input::combo_is_per_app(&name) { (state.app)().await } else { remote_input::App::Any };
+    match remote_input::combo(&name, app).flatten() {
+        Some(combo) => match send_input(&state, vec![remote_input::Event::Chord(combo)]).await {
+            Ok(()) => reply(StatusCode::OK, json!({ "ok": true, "key": name, "app": app.name() })),
+            Err(error) => input_unavailable(error),
+        },
+        None => reply(StatusCode::OK, json!({ "ok": true, "key": name, "app": app.name(), "sent": false })),
     }
 }
 
@@ -497,7 +544,7 @@ mod tests {
             .map(|(path, _)| ((*path).to_owned(), vec!["sh".to_owned(), "-c".to_owned(), format!("echo {path} >> {}", directory.join("ran").display())]))
             .collect();
         let tokens = vec![("legacy".to_owned(), TOKEN.to_owned()), ("pad".to_owned(), PAD_TOKEN.to_owned())];
-        let state = Arc::new(AppState { tokens, input, layout: || Box::pin(async { true }), actions, action_delay: delay });
+        let state = Arc::new(AppState { tokens, input, layout: || Box::pin(async { true }), app: || Box::pin(async { remote_input::App::Jellyfin }), mute: || Box::pin(async { Ok(()) }), actions, action_delay: delay });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
@@ -640,7 +687,7 @@ mod tests {
         assert_eq!(http(address, "GET", "/status", Some(&format!("Bearer {PAD_TOKEN}"))).await.0, 200);
         assert_eq!(http(address, "GET", "/status", Some(&bearer())).await.0, 200, "the old token still works");
         assert_eq!(http(address, "GET", "/status", Some("Bearer pad-token-valu")).await.0, 401);
-        let state = AppState { tokens: vec![("legacy".into(), "a".into()), ("pad".into(), "b".into())], input: Arc::new(Recorder::default()), layout: || Box::pin(async { true }), actions: vec![], action_delay: Duration::ZERO };
+        let state = AppState { tokens: vec![("legacy".into(), "a".into()), ("pad".into(), "b".into())], input: Arc::new(Recorder::default()), layout: || Box::pin(async { true }), app: || Box::pin(async { remote_input::App::Jellyfin }), mute: || Box::pin(async { Ok(()) }), actions: vec![], action_delay: Duration::ZERO };
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer b".parse().unwrap());
         assert_eq!(authenticated(&state, &headers).as_deref(), Some("pad"));
@@ -658,8 +705,14 @@ mod tests {
         assert_eq!(http(address, "POST", "/key/up", Some(&format!("Bearer {PAD_TOKEN}"))).await, (200, json!({ "ok": true, "key": "up" })));
         assert_eq!(http(address, "POST", "/key/playpause", Some(&bearer())).await.0, 200);
         assert_eq!(*recorder.events.lock().unwrap(), vec![remote_input::Event::Tap(103), remote_input::Event::Tap(164)]);
+        // The test state's app is Jellyfin: "next" is Shift+N there, chapters are PageUp/PageDown.
+        recorder.events.lock().unwrap().clear();
+        assert_eq!(http(address, "POST", "/key/next", Some(&bearer())).await, (200, json!({ "ok": true, "key": "next", "app": "jellyfin" })));
+        assert_eq!(http(address, "POST", "/key/chapternext", Some(&bearer())).await.0, 200);
+        let expected: Vec<_> = ["next", "chapternext"].iter().map(|name| remote_input::Event::Chord(remote_input::combo(name, remote_input::App::Jellyfin).flatten().unwrap())).collect();
+        assert_eq!(*recorder.events.lock().unwrap(), expected);
         let (code, body) = http(address, "GET", "/status", Some(&bearer())).await;
-        assert_eq!((code, body["input"]["keys"].as_array().map(Vec::len)), (200, Some(remote_input::KEYS.len())));
+        assert_eq!((code, body["input"]["keys"].as_array().map(Vec::len)), (200, Some(remote_input::KEYS.len() + 1 + remote_input::combo_names().len())));
         assert_eq!(body["input"]["text"], "/text");
     }
 
@@ -674,6 +727,20 @@ mod tests {
         assert!(recorder.events.lock().unwrap().is_empty());
         assert_eq!(http_body(address, "POST", "/pointer", Some(&pad), r#"{"dx":9000,"dy":-3,"click":"left"}"#).await, (200, json!({ "ok": true })));
         assert_eq!(*recorder.events.lock().unwrap(), vec![remote_input::Event::Move { dx: 400, dy: -3 }, remote_input::Event::Tap(remote_input::BTN_LEFT)]);
+    }
+
+    #[tokio::test]
+    async fn mute_and_combos_need_a_token_and_send_their_chord() {
+        let recorder = Arc::new(Recorder::default());
+        let address = serve_with(&scratch("combos"), Duration::ZERO, recorder.clone()).await;
+        let pad = format!("Bearer {PAD_TOKEN}");
+        assert_eq!(http(address, "POST", "/key/steam", None).await.0, 401);
+        assert_eq!(http(address, "POST", "/key/mute", None).await.0, 401);
+        assert_eq!(http(address, "POST", "/key/mute", Some(&pad)).await, (200, json!({ "ok": true, "key": "mute" })));
+        assert!(recorder.events.lock().unwrap().is_empty(), "mute is a system mute, not a key press");
+        assert_eq!(http(address, "POST", "/key/quickaccess", Some(&pad)).await, (200, json!({ "ok": true, "key": "quickaccess", "app": "other" })));
+        let expected = remote_input::combo("quickaccess", remote_input::App::Any).flatten().unwrap();
+        assert_eq!(*recorder.events.lock().unwrap(), vec![remote_input::Event::Chord(expected)]);
     }
 
     #[tokio::test]

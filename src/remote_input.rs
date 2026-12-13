@@ -21,7 +21,10 @@ use std::sync::Mutex;
 
 /// Key names a client may press, with their Linux key codes (`input-event-codes.h`).
 /// `back` is Escape, which Steam Big Picture and most media apps treat as back.
-pub const KEYS: [(&str, u16); 14] = [
+/// `mute` is not here: it is a system mute (`wpctl`), since the mute key does nothing in Gaming
+/// Mode apps (owner's test, 2026-12-13); Monolith Remote handles the name itself.
+/// `next` and `previous` are in `COMBOS`: Jellyfin wants Shift+N/P there.
+pub const KEYS: [(&str, u16); 11] = [
     ("up", 103),
     ("down", 108),
     ("left", 105),
@@ -31,10 +34,7 @@ pub const KEYS: [(&str, u16); 14] = [
     ("home", 172),
     ("volumeup", 115),
     ("volumedown", 114),
-    ("mute", 113),
     ("playpause", 164),
-    ("next", 163),
-    ("previous", 165),
     ("backspace", 14),
 ];
 pub const BTN_LEFT: u16 = 0x110;
@@ -54,6 +54,8 @@ pub enum Event {
     Tap(u16),
     /// Press and release a key with Shift and/or AltGr held: one typed character.
     Char { code: u16, shift: bool, altgr: bool },
+    /// Press and release a key with Ctrl and/or Shift held: one of the fixed `COMBOS`.
+    Chord(Combo),
     Move { dx: i32, dy: i32 },
     Wheel(i32),
 }
@@ -100,12 +102,129 @@ pub fn pointer_events(body: &Value) -> Result<Vec<Event>, String> {
     Ok(events)
 }
 
+// ---------------------------------------------------------------- combos
+
+/// A key with modifiers. Only the fixed rows of `COMBOS` are ever sent with Ctrl.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Combo {
+    pub code: u16,
+    pub ctrl: bool,
+    pub shift: bool,
+}
+
+const fn plain(code: u16) -> Combo {
+    Combo { code, ctrl: false, shift: false }
+}
+const fn shifted(code: u16) -> Combo {
+    Combo { code, ctrl: false, shift: true }
+}
+const fn ctrl_shift(code: u16) -> Combo {
+    Combo { code, ctrl: true, shift: true }
+}
+
+/// The media app in front, told apart by the running Flatpak (`flatpak ps`). `Any` is the row
+/// that applies whatever is in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum App {
+    YouTube,
+    Jellyfin,
+    Any,
+}
+
+impl App {
+    pub fn name(self) -> &'static str {
+        match self {
+            App::YouTube => "youtube",
+            App::Jellyfin => "jellyfin",
+            App::Any => "other",
+        }
+    }
+}
+
+/// Flatpak application IDs of the media apps (owner's White Monolith, 2026-12-13).
+pub const APPS: [(&str, App); 2] = [("rocks.shy.VacuumTube", App::YouTube), ("org.jellyfin.JellyfinDesktop", App::Jellyfin)];
+
+/// The app from `flatpak ps --columns=application` output: exactly one known media app running,
+/// else `Any` (none, or both on the desktop, where the front one can't be told).
+pub fn app_from_flatpaks(listing: &str) -> App {
+    let running: Vec<App> = APPS.iter().filter(|(id, _)| listing.lines().any(|line| line.trim() == *id)).map(|(_, app)| *app).collect();
+    match running.as_slice() {
+        [one] => *one,
+        _ => App::Any,
+    }
+}
+
+const TAB: u16 = 15;
+
+/// Named presses beyond single keys: (name, app, combo). A name with no row for the app in front
+/// and no `Any` row does nothing there. Steam menus: Shift+Tab and Ctrl+Shift+Tab, tested by the
+/// owner on the TV at the library, in VacuumTube and in Jellyfin (2026-12-13).
+pub const COMBOS: &[(&str, App, Combo)] = &[
+    ("steam", App::Any, shifted(TAB)),
+    ("quickaccess", App::Any, ctrl_shift(TAB)),
+    // Media keys, mapped per app from the apps' own sources (checked 2026-12-13):
+    // - Jellyfin Desktop runs jellyfin-web, whose video page (src/apps/legacy/controllers/playback/
+    //   video/index.js @4e5fd39, lines 1330-1435) has J / L = rewind / fast-forward (10 s / 30 s by
+    //   default), Shift+P / Shift+N = previous / next item, PageDown / PageUp = previous / next
+    //   chapter. Its media next/previous keys mean chapters there, hence Shift+N/P for items.
+    // - VacuumTube (YouTube's TV interface): F2 / F3 seek back / forward, per its maintainer
+    //   (shy1132/VacuumTube#151); no chapter keys (#264). Next/previous: the media keys.
+    ("next", App::Any, plain(KEY_NEXTSONG)),
+    ("next", App::Jellyfin, shifted(KEY_N)),
+    ("previous", App::Any, plain(KEY_PREVIOUSSONG)),
+    ("previous", App::Jellyfin, shifted(KEY_P)),
+    ("seekforward", App::Jellyfin, plain(KEY_L)),
+    ("seekforward", App::YouTube, plain(KEY_F3)),
+    ("seekback", App::Jellyfin, plain(KEY_J)),
+    ("seekback", App::YouTube, plain(KEY_F2)),
+    ("chapternext", App::Jellyfin, plain(KEY_PAGEUP)),
+    ("chapterprev", App::Jellyfin, plain(KEY_PAGEDOWN)),
+];
+const KEY_NEXTSONG: u16 = 163;
+const KEY_PREVIOUSSONG: u16 = 165;
+const KEY_N: u16 = 49;
+const KEY_P: u16 = 25;
+const KEY_J: u16 = 36;
+const KEY_L: u16 = 38;
+const KEY_F2: u16 = 60;
+const KEY_F3: u16 = 61;
+const KEY_PAGEUP: u16 = 104;
+const KEY_PAGEDOWN: u16 = 109;
+
+/// `None`: not a combo name. `Some(None)`: a combo name with nothing to send for this app.
+pub fn combo(name: &str, app: App) -> Option<Option<Combo>> {
+    let rows: Vec<&(&str, App, Combo)> = COMBOS.iter().filter(|(known, _, _)| *known == name).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let own = rows.iter().find(|(_, row_app, _)| *row_app == app);
+    let any = rows.iter().find(|(_, row_app, _)| *row_app == App::Any);
+    Some(own.or(any).map(|(_, _, combo)| *combo))
+}
+
+/// Whether the combo depends on the app (so the app must be looked up first).
+pub fn combo_is_per_app(name: &str) -> bool {
+    COMBOS.iter().any(|(known, app, _)| *known == name && *app != App::Any)
+}
+
+/// Every combo name once, in table order.
+pub fn combo_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for (name, _, _) in COMBOS {
+        if !names.contains(name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 // ---------------------------------------------------------------- typing
 
 /// Longest text one request may type.
 pub const MAX_TEXT: usize = 200;
 const SPACE: u16 = 57;
 const SHIFT: u16 = 42;
+const CTRL: u16 = 29;
 const ALTGR: u16 = 100;
 
 /// US key positions for plain ASCII: (code, shift).
@@ -240,6 +359,26 @@ pub fn encode(events: &[Event]) -> Vec<u8> {
                 }
                 push(EV_SYN, 0, 0);
             }
+            Event::Chord(Combo { code, ctrl, shift }) => {
+                if ctrl {
+                    push(EV_KEY, CTRL, 1);
+                }
+                if shift {
+                    push(EV_KEY, SHIFT, 1);
+                }
+                push(EV_SYN, 0, 0);
+                push(EV_KEY, code, 1);
+                push(EV_SYN, 0, 0);
+                push(EV_KEY, code, 0);
+                push(EV_SYN, 0, 0);
+                if shift {
+                    push(EV_KEY, SHIFT, 0);
+                }
+                if ctrl {
+                    push(EV_KEY, CTRL, 0);
+                }
+                push(EV_SYN, 0, 0);
+            }
             Event::Move { dx, dy } => {
                 if dx != 0 {
                     push(EV_REL, REL_X, dx);
@@ -288,7 +427,9 @@ impl Uinput {
             set(UI_SET_EVBIT, kind)?;
         }
         // The named keys, the whole main block for typing (Esc .. Space), AltGr and the buttons.
-        for code in KEYS.iter().map(|(_, code)| *code).chain(1..=57).chain([ALTGR, BTN_LEFT, BTN_RIGHT]) {
+        // Combos may use keys outside the main block (PageUp/PageDown, ...).
+        let combo_keys = COMBOS.iter().map(|(_, _, combo)| combo.code);
+        for code in KEYS.iter().map(|(_, code)| *code).chain(1..=57).chain(combo_keys).chain([ALTGR, BTN_LEFT, BTN_RIGHT]) {
             set(UI_SET_KEYBIT, code)?;
         }
         for code in [REL_X, REL_Y, REL_WHEEL] {
@@ -332,7 +473,7 @@ impl Sink for Uinput {
                 *device = None;
                 return Err(format!("uinput write: {error}"));
             }
-            if matches!(event, Event::Char { .. }) {
+            if matches!(event, Event::Char { .. } | Event::Chord(_)) {
                 std::thread::sleep(std::time::Duration::from_millis(8));
             }
         }
@@ -348,7 +489,7 @@ mod tests {
     #[test]
     fn the_key_allow_list_is_fixed() {
         let names: Vec<&str> = KEYS.iter().map(|(name, _)| *name).collect();
-        assert_eq!(names, ["up", "down", "left", "right", "enter", "back", "home", "volumeup", "volumedown", "mute", "playpause", "next", "previous", "backspace"]);
+        assert_eq!(names, ["up", "down", "left", "right", "enter", "back", "home", "volumeup", "volumedown", "playpause", "backspace"]);
         assert_eq!(key_code("up"), Some(103));
         assert_eq!(key_code("sysrq"), None);
         assert_eq!(key_code("UP"), None, "names are exact");
@@ -398,6 +539,47 @@ mod tests {
         assert_eq!(skipped, 2, "¿ needs AltGr on US-International, € is not typeable");
         assert_eq!(text_events("日本", true).1, 2);
         assert_eq!(text_events("\n\t", true).1, 2, "control characters are never typed");
+    }
+
+    #[test]
+    fn steam_menus_are_the_same_everywhere() {
+        for app in [App::YouTube, App::Jellyfin, App::Any] {
+            assert_eq!(combo("steam", app), Some(Some(shifted(TAB))));
+            assert_eq!(combo("quickaccess", app), Some(Some(ctrl_shift(TAB))));
+        }
+        assert_eq!(combo("sysrq", App::Any), None);
+        assert!(!combo_is_per_app("steam"));
+        assert!(combo_names().iter().all(|name| key_code(name).is_none() && *name != "mute"), "combo names never shadow keys");
+    }
+
+    #[test]
+    fn media_keys_follow_the_app_in_front() {
+        assert_eq!(combo("next", App::Jellyfin), Some(Some(shifted(KEY_N))));
+        assert_eq!(combo("next", App::YouTube), Some(Some(plain(KEY_NEXTSONG))));
+        assert_eq!(combo("previous", App::Any), Some(Some(plain(KEY_PREVIOUSSONG))));
+        assert_eq!(combo("seekforward", App::Jellyfin), Some(Some(plain(KEY_L))));
+        assert_eq!(combo("seekback", App::YouTube), Some(Some(plain(KEY_F2))));
+        assert_eq!(combo("seekforward", App::Any), Some(None), "unknown app: nothing rather than a guess");
+        assert_eq!(combo("chapternext", App::Jellyfin), Some(Some(plain(KEY_PAGEUP))));
+        assert_eq!(combo("chapterprev", App::YouTube), Some(None), "YouTube TV has no chapter key");
+        assert!(combo_is_per_app("next") && combo_is_per_app("seekback") && !combo_is_per_app("quickaccess"));
+        assert!(COMBOS.iter().all(|(_, _, combo)| !combo.ctrl || combo.code == TAB), "Ctrl only for the Steam menus");
+    }
+
+    #[test]
+    fn the_app_comes_from_the_running_flatpaks() {
+        assert_eq!(app_from_flatpaks("org.jellyfin.JellyfinDesktop\norg.jellyfin.JellyfinDesktop\n"), App::Jellyfin);
+        assert_eq!(app_from_flatpaks("rocks.shy.VacuumTube\norg.mozilla.firefox\n"), App::YouTube);
+        assert_eq!(app_from_flatpaks("rocks.shy.VacuumTube\norg.jellyfin.JellyfinDesktop\n"), App::Any, "both: can't tell which is in front");
+        assert_eq!(app_from_flatpaks(""), App::Any);
+        assert_eq!(app_from_flatpaks("rocks.shy.VacuumTubeX\n"), App::Any, "exact IDs only");
+    }
+
+    #[test]
+    fn a_chord_holds_its_modifiers_around_the_key() {
+        let bytes = encode(&[Event::Chord(ctrl_shift(TAB))]);
+        let codes: Vec<(u16, i32)> = bytes.chunks(24).map(|r| (u16::from_ne_bytes([r[18], r[19]]), i32::from_ne_bytes(r[20..24].try_into().unwrap()))).collect();
+        assert_eq!(codes, [(CTRL, 1), (SHIFT, 1), (0, 0), (TAB, 1), (0, 0), (TAB, 0), (0, 0), (SHIFT, 0), (CTRL, 0), (0, 0)]);
     }
 
     #[test]
