@@ -178,6 +178,28 @@ Steam's menu wins over the watchdog's job block.
   log "not overriding: other sleep blocks: dry-run: test". Without the foreign lock, the same
   line suspends the machine when a job holds the block.
 
+### Monolith Remote's Sleep over the job block (2026-12-14)
+
+Owner, 2026-12-14: Pharos's hold-to-sleep wins over the job block, as Steam's menu Sleep does.
+
+- **Request:** `POST /suspend?over_job=1`. Pharos sends this. A plain `/suspend` (the laptop's
+  and the phone's `monolith-remote suspend`, agents) keeps the refusal below.
+- **Every `/suspend`** first reads the block-mode sleep inhibitors (logind, system bus):
+  - **No block:** 202, then plain `systemctl suspend`.
+  - **Another holder** (the manual block, a `monolith-compute` job, `jellyfin-daily-tasks`, the
+    SMART long test): 409 `{"error": "sleep is blocked", "blocked_by": [{"who", "why"}]}`,
+    nothing runs. This applies with or without the flag.
+  - **Only the watchdog's job block:**
+    - without the flag: the same 409;
+    - with `over_job=1`: 202 `{"over_job": true}`, then the same yield as Steam's path
+      (steps 1 to 4 above).
+  - **Inhibitors unreadable:** no yield, plain `systemctl suspend`, and logind decides.
+- `suspend = true` is not required here; a Sleep from Monolith Remote is a manual action, not
+  the policy's.
+- A yield that fails after the 202 (another block appears, or the job block stays 15 s) is only
+  logged. Pharos sees White Monolith still awake at its 20 s recheck.
+- **Check:** `journalctl --user -u monolith-remote | grep -i "job block\|SUSPENDING"`.
+
 ## OpenRGB SDK baseline
 
 `openrgb-sdk.service` runs the existing OpenRGB AppImage as a rootless, loopback-only

@@ -17,9 +17,9 @@
 //! 200 characters, without Ctrl/Alt/Super (owner, 2026-12-13: search in YouTube and Jellyfin).
 
 use crate::remote_input::{self, Sink};
-use crate::{controller, gateway};
+use crate::{controller, gateway, sleep_policy};
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -63,8 +63,10 @@ struct AppState {
     app: Probe<remote_input::App>,
     /// Toggle the system mute.
     mute: Probe<Result<(), String>>,
-    /// Active sleep blocks, as (who, why): `/suspend` is refused up front while any exist.
-    sleep_blocks: Probe<Vec<(String, String)>>,
+    /// Active block-mode sleep inhibitors, as (who, why).
+    sleep_blocks: Probe<Result<Vec<(String, String)>, String>>,
+    /// Suspend over the watchdog's job block for the named device (the sleep policy's yield).
+    suspend_over_job: fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>,
     /// Seek the playing media player by microseconds; returns its bus name.
     seek: fn(i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>,
     actions: Vec<(String, Vec<String>)>,
@@ -77,7 +79,7 @@ type Probe<T> = fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + 
 impl AppState {
     fn production(tokens: Vec<(String, String)>) -> Self {
         let actions = ACTIONS.iter().map(|(path, argv)| ((*path).to_owned(), argv.iter().map(|word| (*word).to_owned()).collect())).collect();
-        Self { tokens, input: Arc::new(remote_input::Uinput::new()), layout: || Box::pin(layout_is_international()), app: || Box::pin(media_app()), mute: || Box::pin(toggle_mute()), seek: |offset| Box::pin(mpris_seek(offset)), sleep_blocks: || Box::pin(sleep_blocks()), actions, action_delay: ACTION_DELAY }
+        Self { tokens, input: Arc::new(remote_input::Uinput::new()), layout: || Box::pin(layout_is_international()), app: || Box::pin(media_app()), mute: || Box::pin(toggle_mute()), seek: |offset| Box::pin(mpris_seek(offset)), sleep_blocks: || Box::pin(async { sleep_policy::list_inhibitors().await.and_then(|text| sleep_policy::sleep_blocks(&text)) }), suspend_over_job: |device| Box::pin(suspend_over_job(device)), actions, action_delay: ACTION_DELAY }
     }
 }
 
@@ -127,57 +129,64 @@ async fn status(State(state): State<Shared>, headers: HeaderMap) -> Response {
     reply(StatusCode::OK, json!({ "status": "ok", "actions": actions, "manual_suspend_block": block, "lighting": lighting, "sleep_policy": sleep_policy_status(), "input": { "keys": keys, "pointer": "/pointer", "text": "/text" } }))
 }
 
-async fn action(State(state): State<Shared>, Path(name): Path<String>, headers: HeaderMap) -> Response {
+async fn action(State(state): State<Shared>, Path(name): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
     let path = format!("/{name}");
     // An unknown path is a 404 before authentication is even considered.
     let Some((_, argv)) = state.actions.iter().find(|(known, _)| *known == path) else { return not_found().await };
     let Some(device) = authenticated(&state, &headers) else { return unauthorized() };
-    // A suspend that logind would refuse (a block inhibitor, e.g. the event watchdog's "a job is
-    // actively running") is refused here with the reason, instead of a 202 and a refusal that only
-    // reaches the log (owner's test from Pharos, 2026-12-14).
+    // Sleep blocks (owner's tests from Pharos, 2026-12-14). A suspend that logind would refuse is
+    // refused here with who and why, instead of a 202 and a refusal that only reaches the log.
+    // One exception: when the watchdog's job block is the only block and the caller asks with
+    // `?over_job=1` (Pharos's hold-to-sleep), the Sleep wins over the job block as Steam's menu
+    // Sleep does (owner decision 2026-12-07, extended to Pharos 2026-12-14), through the sleep
+    // policy's yield: the job is frozen across the sleep, not ended. Any other holder (the manual
+    // block, a compute job, Jellyfin's daily tasks, the SMART test) still refuses. Unreadable
+    // inhibitors: no yield, plain systemctl, and logind decides.
+    let mut over_job = false;
     if path == "/suspend" {
-        let blocks = (state.sleep_blocks)().await;
-        if !blocks.is_empty() {
-            eprintln!("Action {path} requested by {device}: refused, sleep is blocked ({blocks:?})");
-            let blocked_by: Vec<Value> = blocks.iter().map(|(who, why)| json!({ "who": who, "why": why })).collect();
-            return reply(StatusCode::CONFLICT, json!({ "error": "sleep is blocked", "blocked_by": blocked_by }));
+        match (state.sleep_blocks)().await {
+            Err(error) => eprintln!("Action {path} requested by {device}: sleep inhibitors unreadable ({error}); logind decides"),
+            Ok(blocks) if !blocks.is_empty() => {
+                let only_job = blocks.iter().all(|(who, _)| who == sleep_policy::WATCHDOG_WHO);
+                over_job = only_job && asks_over_job(query.as_deref());
+                if !over_job {
+                    eprintln!("Action {path} requested by {device}: refused, sleep is blocked ({blocks:?})");
+                    let blocked_by: Vec<Value> = blocks.iter().map(|(who, why)| json!({ "who": who, "why": why })).collect();
+                    return reply(StatusCode::CONFLICT, json!({ "error": "sleep is blocked", "blocked_by": blocked_by }));
+                }
+            }
+            Ok(_) => {}
         }
     }
     let argv = argv.clone();
     let delay = state.action_delay;
+    let over = state.suspend_over_job;
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
-        eprintln!("Action {path} requested by {device}");
-        execute(&path, &argv).await;
-    });
-    reply(StatusCode::ACCEPTED, json!({ "accepted": true, "action": name }))
-}
-
-/// Block-mode sleep inhibitors from logind's `ListInhibitors` (`busctl --json=short` output).
-fn sleep_blocks_from(json_text: &str) -> Vec<(String, String)> {
-    let Ok(parsed) = serde_json::from_str::<Value>(json_text) else { return Vec::new() };
-    let rows = parsed["data"][0].as_array().cloned().unwrap_or_default();
-    rows.iter()
-        .filter_map(|row| {
-            let field = |index: usize| row.get(index).and_then(Value::as_str).unwrap_or_default().to_owned();
-            let sleeps = field(0).split(':').any(|what| what == "sleep");
-            (sleeps && field(3) == "block").then(|| (field(1), field(2)))
-        })
-        .collect()
-}
-
-/// The active sleep blocks; empty when logind can't be asked (systemctl still has the last word).
-/// logind is on the system bus (the user bus has no login1: the first version asked there and
-/// always fell through, owner's retest 2026-12-14).
-async fn sleep_blocks() -> Vec<(String, String)> {
-    let args = ["--json=short", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "ListInhibitors"];
-    match busctl_on("--system", &args).await {
-        Ok(text) => sleep_blocks_from(&text),
-        Err(error) => {
-            eprintln!("Could not list sleep inhibitors: {error}");
-            Vec::new()
+        if over_job {
+            eprintln!("Action {path} requested by {device}, over the job block");
+            if let Err(error) = over(device).await {
+                eprintln!("{path}: could not suspend over the job block: {error}");
+            }
+        } else {
+            eprintln!("Action {path} requested by {device}");
+            execute(&path, &argv).await;
         }
+    });
+    let mut body = json!({ "accepted": true, "action": name });
+    if over_job {
+        body["over_job"] = json!(true);
     }
+    reply(StatusCode::ACCEPTED, body)
+}
+
+/// Whether the query string asks a Sleep to win over the job block (`over_job=1`).
+fn asks_over_job(query: Option<&str>) -> bool {
+    query.is_some_and(|query| query.split('&').any(|pair| pair == "over_job=1"))
+}
+
+async fn suspend_over_job(device: String) -> Result<(), String> {
+    sleep_policy::suspend_over_job_block("remote", "for Monolith Remote's Sleep", &format!("Sleep from Monolith Remote ({device}) over the job block")).await
 }
 
 async fn execute(action: &str, argv: &[String]) {
@@ -226,12 +235,7 @@ async fn toggle_mute() -> Result<(), String> {
 const SEEK_STEP_US: i64 = 10_000_000;
 
 async fn busctl<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<String, String> {
-    busctl_on("--user", args).await
-}
-
-/// busctl on the given bus ("--user" for media players, "--system" for logind).
-async fn busctl_on<S: AsRef<std::ffi::OsStr>>(bus: &str, args: &[S]) -> Result<String, String> {
-    let run = Command::new("busctl").arg(bus).args(args).stdin(Stdio::null()).output();
+    let run = Command::new("busctl").arg("--user").args(args).stdin(Stdio::null()).output();
     match timeout(Duration::from_secs(3), run).await {
         Ok(Ok(output)) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
         Ok(Ok(output)) => Err(format!("busctl: {}", String::from_utf8_lossy(&output.stderr).trim())),
@@ -645,7 +649,7 @@ mod tests {
             .map(|(path, _)| ((*path).to_owned(), vec!["sh".to_owned(), "-c".to_owned(), format!("echo {path} >> {}", directory.join("ran").display())]))
             .collect();
         let tokens = vec![("legacy".to_owned(), TOKEN.to_owned()), ("pad".to_owned(), PAD_TOKEN.to_owned())];
-        let state = Arc::new(AppState { tokens, input, layout: || Box::pin(async { true }), app: || Box::pin(async { remote_input::App::Jellyfin }), mute: || Box::pin(async { Ok(()) }), seek: |_| Box::pin(async { Ok("org.mpris.MediaPlayer2.test".to_owned()) }), sleep_blocks: || Box::pin(async { Vec::new() }), actions, action_delay: delay });
+        let state = Arc::new(AppState { tokens, input, layout: || Box::pin(async { true }), app: || Box::pin(async { remote_input::App::Jellyfin }), mute: || Box::pin(async { Ok(()) }), seek: |_| Box::pin(async { Ok("org.mpris.MediaPlayer2.test".to_owned()) }), sleep_blocks: || Box::pin(async { Ok(Vec::new()) }), suspend_over_job: |_| Box::pin(async { Ok(()) }), actions, action_delay: delay });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
@@ -788,7 +792,7 @@ mod tests {
         assert_eq!(http(address, "GET", "/status", Some(&format!("Bearer {PAD_TOKEN}"))).await.0, 200);
         assert_eq!(http(address, "GET", "/status", Some(&bearer())).await.0, 200, "the old token still works");
         assert_eq!(http(address, "GET", "/status", Some("Bearer pad-token-valu")).await.0, 401);
-        let state = AppState { tokens: vec![("legacy".into(), "a".into()), ("pad".into(), "b".into())], input: Arc::new(Recorder::default()), layout: || Box::pin(async { true }), app: || Box::pin(async { remote_input::App::Jellyfin }), mute: || Box::pin(async { Ok(()) }), seek: |_| Box::pin(async { Ok("org.mpris.MediaPlayer2.test".to_owned()) }), sleep_blocks: || Box::pin(async { Vec::new() }), actions: vec![], action_delay: Duration::ZERO };
+        let state = AppState { tokens: vec![("legacy".into(), "a".into()), ("pad".into(), "b".into())], input: Arc::new(Recorder::default()), layout: || Box::pin(async { true }), app: || Box::pin(async { remote_input::App::Jellyfin }), mute: || Box::pin(async { Ok(()) }), seek: |_| Box::pin(async { Ok("org.mpris.MediaPlayer2.test".to_owned()) }), sleep_blocks: || Box::pin(async { Ok(Vec::new()) }), suspend_over_job: |_| Box::pin(async { Ok(()) }), actions: vec![], action_delay: Duration::ZERO };
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer b".parse().unwrap());
         assert_eq!(authenticated(&state, &headers).as_deref(), Some("pad"));
@@ -844,16 +848,12 @@ mod tests {
         assert_eq!(*recorder.events.lock().unwrap(), vec![remote_input::Event::Chord(expected)]);
     }
 
-    #[test]
-    fn only_block_mode_sleep_inhibitors_count() {
-        let listing = r#"{"type":"a(ssssuu)","data":[[["sleep","Monolith-Event-Watchdog","a job is actively running","block",1000,216008],["sleep","UPower","Pause device polling","delay",0,1600],["shutdown:sleep","X","both","block",0,1],["shutdown","Y","not sleep","block",0,2]]]}"#;
-        assert_eq!(sleep_blocks_from(listing), [("Monolith-Event-Watchdog".to_owned(), "a job is actively running".to_owned()), ("X".to_owned(), "both".to_owned())]);
-        assert!(sleep_blocks_from("not json").is_empty());
-    }
+    type Blocks = Probe<Result<Vec<(String, String)>, String>>;
+    type Over = fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
 
-    #[tokio::test]
-    async fn a_blocked_suspend_is_refused_with_the_reason_and_not_run() {
-        let directory = scratch("blocked-suspend");
+    /// A server whose `/suspend` writes a file instead of suspending, with the given blocks and yield.
+    async fn suspend_server(name: &str, sleep_blocks: Blocks, suspend_over_job: Over) -> (SocketAddr, PathBuf) {
+        let directory = scratch(name);
         let actions = vec![("/suspend".to_owned(), vec!["sh".to_owned(), "-c".to_owned(), format!("echo ran >> {}", directory.join("ran").display())])];
         let state = Arc::new(AppState {
             tokens: vec![("pad".to_owned(), PAD_TOKEN.to_owned())],
@@ -862,18 +862,77 @@ mod tests {
             app: || Box::pin(async { remote_input::App::Any }),
             mute: || Box::pin(async { Ok(()) }),
             seek: |_| Box::pin(async { Ok(String::new()) }),
-            sleep_blocks: || Box::pin(async { vec![("Monolith-Event-Watchdog".to_owned(), "a job is actively running".to_owned())] }),
+            sleep_blocks,
+            suspend_over_job,
             actions,
             action_delay: Duration::ZERO,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+        (address, directory)
+    }
+
+    fn job_block() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<(String, String)>, String>> + Send>> {
+        Box::pin(async { Ok(vec![(sleep_policy::WATCHDOG_WHO.to_owned(), "a job is actively running".to_owned())]) })
+    }
+
+    static YIELDED_FOR: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static FOREIGN_YIELDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static PLAIN_YIELDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[tokio::test]
+    async fn a_blocked_suspend_is_refused_with_the_reason_and_not_run() {
+        let (address, directory) = suspend_server("blocked-suspend", job_block, |_| {
+            PLAIN_YIELDED.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        })
+        .await;
         let (code, body) = http(address, "POST", "/suspend", Some(&format!("Bearer {PAD_TOKEN}"))).await;
         assert_eq!(code, 409);
         assert_eq!(body["blocked_by"][0]["why"], "a job is actively running");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!directory.join("ran").exists(), "the suspend command never ran");
+        assert!(!PLAIN_YIELDED.load(std::sync::atomic::Ordering::SeqCst), "a plain /suspend never yields the job block");
+    }
+
+    #[tokio::test]
+    async fn a_suspend_asked_over_the_job_block_yields_it_instead_of_running_the_command() {
+        let (address, directory) = suspend_server("over-job", job_block, |device| {
+            YIELDED_FOR.lock().unwrap().push(device);
+            Box::pin(async { Ok(()) })
+        })
+        .await;
+        let (code, body) = http(address, "POST", "/suspend?over_job=1", Some(&format!("Bearer {PAD_TOKEN}"))).await;
+        assert_eq!((code, body), (202, json!({ "accepted": true, "action": "suspend", "over_job": true })));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(*YIELDED_FOR.lock().unwrap(), ["pad"], "the sleep policy's yield ran once, for pad");
+        assert!(!directory.join("ran").exists(), "the plain suspend command did not run");
+    }
+
+    #[tokio::test]
+    async fn another_block_refuses_even_a_suspend_asked_over_the_job_block() {
+        let (address, directory) = suspend_server(
+            "foreign-block",
+            || Box::pin(async { Ok(vec![(sleep_policy::WATCHDOG_WHO.to_owned(), "a job is actively running".to_owned()), ("monolith-compute".to_owned(), "a compute job runs".to_owned())]) }),
+            |_| {
+                FOREIGN_YIELDED.store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            },
+        )
+        .await;
+        let (code, body) = http(address, "POST", "/suspend?over_job=1", Some(&format!("Bearer {PAD_TOKEN}"))).await;
+        assert_eq!(code, 409);
+        assert_eq!(body["blocked_by"][1]["who"], "monolith-compute");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!FOREIGN_YIELDED.load(std::sync::atomic::Ordering::SeqCst), "nothing yielded");
+        assert!(!directory.join("ran").exists(), "nothing ran");
+    }
+
+    #[test]
+    fn only_an_exact_over_job_pair_asks_for_it() {
+        assert!(asks_over_job(Some("over_job=1")) && asks_over_job(Some("x=2&over_job=1")));
+        assert!(!asks_over_job(None) && !asks_over_job(Some("over_job=0")) && !asks_over_job(Some("over_job=10")));
     }
 
     #[test]

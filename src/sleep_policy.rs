@@ -74,7 +74,7 @@ const SUMMARY_EVERY: Duration = Duration::from_secs(15 * 60);
 const RDP_PORT: u16 = 3389;
 const SUNSHINE_TCP: [u16; 3] = [47984, 47989, 48010];
 const SUNSHINE_UDP: std::ops::RangeInclusive<u16> = 47998..=48010;
-const WATCHDOG_WHO: &str = "Monolith-Event-Watchdog";
+pub(crate) const WATCHDOG_WHO: &str = "Monolith-Event-Watchdog";
 /// How often the pre-sleep cue request is renewed while it shows.
 const CUE_RENEW: Duration = Duration::from_secs(60);
 /// After a suspend request succeeds, wait this long before another (the suspend itself
@@ -406,7 +406,7 @@ fn blocks(list_inhibitors_json: &str) -> Result<Vec<String>, String> {
 }
 
 /// Every `block`-mode sleep inhibitor as (who, why), the watchdog's included.
-fn sleep_blocks(list_inhibitors_json: &str) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn sleep_blocks(list_inhibitors_json: &str) -> Result<Vec<(String, String)>, String> {
     let reply: Value = serde_json::from_str(list_inhibitors_json).map_err(|error| format!("inhibitor list: {error}"))?;
     let entries = reply["data"][0].as_array().ok_or("inhibitor list has no entries")?;
     Ok(entries
@@ -418,7 +418,7 @@ fn sleep_blocks(list_inhibitors_json: &str) -> Result<Vec<(String, String)>, Str
         .collect())
 }
 
-async fn list_inhibitors() -> Result<String, String> {
+pub(crate) async fn list_inhibitors() -> Result<String, String> {
     output("busctl", &["--json=short", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "ListInhibitors"]).await
 }
 
@@ -559,10 +559,11 @@ fn write_sleep_request(until_unix: u64, reason: &str) -> Result<(), String> {
 
 /// Ask the watchdog to yield, wait until no sleep block is left, and suspend. Gives up if
 /// another block appears or the job block stays. Every way out but a suspend withdraws the
-/// request; after a suspend, the wake (or the request's own expiry) does.
-async fn suspend_over_job_block(refused_unix: u64) -> Result<(), String> {
-    let reason = format!("Steam's Sleep at {} was refused by the job block", clock(refused_unix));
-    write_sleep_request(wall_now().as_secs() + SLEEP_REQUEST_FOR, &reason)?;
+/// request; after a suspend, the wake (or the request's own expiry) does. Used for Steam's
+/// refused Sleep and for Monolith Remote's Sleep over the job block (owner 2026-12-14);
+/// `component` and `what` only shape the log line.
+pub(crate) async fn suspend_over_job_block(component: &str, what: &str, reason: &str) -> Result<(), String> {
+    write_sleep_request(wall_now().as_secs() + SLEEP_REQUEST_FOR, reason)?;
     let started = Instant::now();
     let outcome = loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -585,7 +586,7 @@ async fn suspend_over_job_block(refused_unix: u64) -> Result<(), String> {
         clear_sleep_request();
         return Err(error);
     }
-    eprintln!("monolithd sleep-policy: SUSPENDING for Steam's Sleep ({reason}; the job block yielded after {} ms)", started.elapsed().as_millis());
+    eprintln!("monolithd {component}: SUSPENDING {what} ({reason}; the job block yielded after {} ms)", started.elapsed().as_millis());
     output("systemctl", &["suspend"]).await.map(|_| ()).inspect_err(|_| clear_sleep_request())
 }
 
@@ -936,7 +937,10 @@ pub async fn run(arguments: Vec<String>) -> Result<(), String> {
                         };
                         let outcome = match verdict {
                             Err(why) => Err(format!("not overriding: {why}")),
-                            Ok(()) => suspend_over_job_block(refused).await.map_err(|error| format!("could not suspend: {error}")),
+                            Ok(()) => {
+                                let reason = format!("Steam's Sleep at {} was refused by the job block", clock(refused));
+                                suspend_over_job_block("sleep-policy", "for Steam's Sleep", &reason).await.map_err(|error| format!("could not suspend: {error}"))
+                            }
                         };
                         match outcome {
                             Ok(()) => actor.hold_until = Some(Instant::now() + AFTER_SUSPEND),
