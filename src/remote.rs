@@ -167,9 +167,11 @@ fn sleep_blocks_from(json_text: &str) -> Vec<(String, String)> {
 }
 
 /// The active sleep blocks; empty when logind can't be asked (systemctl still has the last word).
+/// logind is on the system bus (the user bus has no login1: the first version asked there and
+/// always fell through, owner's retest 2026-12-14).
 async fn sleep_blocks() -> Vec<(String, String)> {
     let args = ["--json=short", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "ListInhibitors"];
-    match busctl(&args).await {
+    match busctl_on("--system", &args).await {
         Ok(text) => sleep_blocks_from(&text),
         Err(error) => {
             eprintln!("Could not list sleep inhibitors: {error}");
@@ -224,7 +226,12 @@ async fn toggle_mute() -> Result<(), String> {
 const SEEK_STEP_US: i64 = 10_000_000;
 
 async fn busctl<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<String, String> {
-    let run = Command::new("busctl").arg("--user").args(args).stdin(Stdio::null()).output();
+    busctl_on("--user", args).await
+}
+
+/// busctl on the given bus ("--user" for media players, "--system" for logind).
+async fn busctl_on<S: AsRef<std::ffi::OsStr>>(bus: &str, args: &[S]) -> Result<String, String> {
+    let run = Command::new("busctl").arg(bus).args(args).stdin(Stdio::null()).output();
     match timeout(Duration::from_secs(3), run).await {
         Ok(Ok(output)) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
         Ok(Ok(output)) => Err(format!("busctl: {}", String::from_utf8_lossy(&output.stderr).trim())),
