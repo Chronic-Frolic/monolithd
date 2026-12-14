@@ -159,13 +159,16 @@ async fn send_input(state: &AppState, events: Vec<remote_input::Event>) -> Resul
     tokio::task::spawn_blocking(move || input.send(&events)).await.map_err(|error| format!("input task: {error}"))?
 }
 
-/// The media app from the running Flatpaks; `Any` when that can't be told.
+/// The media app from the running Flatpaks and a `decktube` process; `Any` when that can't be told.
 async fn media_app() -> remote_input::App {
-    let run = Command::new("flatpak").args(["ps", "--columns=application"]).stdin(Stdio::null()).output();
-    match timeout(Duration::from_secs(3), run).await {
-        Ok(Ok(output)) if output.status.success() => remote_input::app_from_flatpaks(&String::from_utf8_lossy(&output.stdout)),
-        _ => remote_input::App::Any,
-    }
+    let flatpaks = Command::new("flatpak").args(["ps", "--columns=application"]).stdin(Stdio::null()).output();
+    let listing = match timeout(Duration::from_secs(3), flatpaks).await {
+        Ok(Ok(output)) if output.status.success() => String::from_utf8_lossy(&output.stdout).into_owned(),
+        _ => return remote_input::App::Any,
+    };
+    let decktube = Command::new("pgrep").args(["-x", "decktube"]).stdin(Stdio::null()).output();
+    let decktube = matches!(timeout(Duration::from_secs(3), decktube).await, Ok(Ok(output)) if output.status.success());
+    remote_input::app_from(&listing, decktube)
 }
 
 /// Toggle mute on the default output (the TV in Gaming Mode).
@@ -203,8 +206,9 @@ fn pick_player(players: &[(String, String)]) -> Option<String> {
     first("\"Playing\"").or_else(|| first("\"Paused\""))
 }
 
-/// Seek the playing media player through MPRIS (the system media-player interface; Chromium
-/// apps such as DeckTube and VacuumTube offer it, `CanSeek` true, checked 2026-12-13).
+/// Seek the playing media player through MPRIS (the system media-player interface), for apps
+/// with no seek keys. Not for YouTube: there it only moved the video element and YouTube's
+/// player put playback back (owner, 2026-12-13); YouTube gets its own L/J keys instead.
 async fn mpris_seek(offset_us: i64) -> Result<String, String> {
     let mut players = Vec::new();
     for name in mpris_names(&busctl(&["list", "--no-pager", "--no-legend"]).await?) {
