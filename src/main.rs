@@ -19,6 +19,7 @@ mod paths;
 mod hardware;
 mod input_activity;
 mod jellyfin;
+mod monitor;
 mod job;
 mod sleep_policy;
 mod steam;

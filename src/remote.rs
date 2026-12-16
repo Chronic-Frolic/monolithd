@@ -15,9 +15,12 @@
 //! still works, as the device `legacy`. `POST /key/{name}` and `POST /pointer` drive a virtual
 //! keyboard and pointer, with their own allow-list (`remote_input`). `POST /text` types up to
 //! 200 characters, without Ctrl/Alt/Super (owner, 2026-12-13: search in YouTube and Jellyfin).
+//!
+//! `GET /monitor` (2026-12-16, Pharos's Server tab): jobs, faults, machine, storage tiers, drives
+//! and Uptime Kuma in one read-only reply (`monitor.rs`); `/status` is unchanged.
 
 use crate::remote_input::{self, Sink};
-use crate::{controller, gateway, sleep_policy};
+use crate::{controller, gateway, monitor, sleep_policy};
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -127,6 +130,28 @@ async fn status(State(state): State<Shared>, headers: HeaderMap) -> Response {
     keys.push("mute");
     keys.extend(remote_input::combo_names());
     reply(StatusCode::OK, json!({ "status": "ok", "actions": actions, "manual_suspend_block": block, "lighting": lighting, "sleep_policy": sleep_policy_status(), "input": { "keys": keys, "pointer": "/pointer", "text": "/text" } }))
+}
+
+/// Everything Pharos's Server tab shows (`monitor.rs`). Read-only: any device token may ask.
+async fn monitor_status(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if authenticated(&state, &headers).is_none() {
+        return unauthorized();
+    }
+    let request = json!({ "op": "status" });
+    let (block, controller, slow) = tokio::join!(manual_block_status(), ask(controller::call(&request)), monitor::slow_parts());
+    reply(
+        StatusCode::OK,
+        json!({
+            "status": "ok",
+            "sleep_policy": sleep_policy_status(),
+            "manual_suspend_block": block,
+            "controller": monitor::controller(controller),
+            "machine": monitor::machine(),
+            "storage": slow["storage"],
+            "drives": slow["drives"],
+            "kuma": slow["kuma"],
+        }),
+    )
 }
 
 async fn action(State(state): State<Shared>, Path(name): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
@@ -541,6 +566,7 @@ fn summarize_controller(status: Result<Value, String>) -> Value {
 fn router(state: Shared) -> Router {
     Router::new()
         .route("/status", get(status))
+        .route("/monitor", get(monitor_status))
         .route("/{action}", post(action))
         .route("/key/{name}", post(key))
         .route("/pointer", post(pointer))
@@ -685,6 +711,20 @@ mod tests {
 
     fn ran(directory: &std::path::Path) -> Vec<String> {
         std::fs::read_to_string(directory.join("ran")).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    #[tokio::test]
+    async fn monitor_needs_a_token_and_answers_with_every_part() {
+        let address = serve(&scratch("monitor"), Duration::ZERO).await;
+        for authorization in [None, Some("Bearer wrong")] {
+            assert_eq!(http(address, "GET", "/monitor", authorization).await, (401, json!({ "error": "unauthorized" })), "{authorization:?}");
+        }
+        assert_eq!(http(address, "POST", "/monitor", Some(&bearer())).await.0, 404, "read-only");
+        let (code, body) = http(address, "GET", "/monitor", Some(&format!("Bearer {PAD_TOKEN}"))).await;
+        assert_eq!(code, 200);
+        for part in ["sleep_policy", "manual_suspend_block", "controller", "machine", "storage", "drives", "kuma"] {
+            assert!(body[part].is_object(), "{part}: {body}");
+        }
     }
 
     #[tokio::test]
