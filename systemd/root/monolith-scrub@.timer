@@ -2,8 +2,12 @@
 Description=Monthly btrfs scrub of %f
 
 [Timer]
-OnCalendar=monthly
-RandomizedDelaySec=6h
+# At 08:01, inside the 08:00 daily wake (server-config monolith-daily-wake.timer), the one time
+# White Monolith is sure to be up (owner, 2026-12-16). Until then this was "monthly" plus up to
+# 6 h at random, which mostly ran at whatever resume came next. Each instance sets its own day
+# in a stagger.conf drop-in, a week apart (server-config runbooks/storage.md, "Scrubs").
+# Persistent=true still runs a scrub missed while the machine was off at the next boot.
+OnCalendar=*-*-01 08:01
 Persistent=true
 
 [Install]
