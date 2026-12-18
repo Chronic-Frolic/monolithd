@@ -13,5 +13,6 @@ default = "per_service"
 
 [storage]
 # btrfs mounts to watch for health and scrubs (added on filesystem day, 2026-10-15). A watched
-# mount that is missing or not btrfs raises a Fault on every LED zone.
-mounts = ["/var/storage/protected", "/var/storage/bulk-a", "/var/storage/bulk-b"]
+# mount that is missing or not btrfs raises a Fault on every LED zone. /var/home is the system
+# SSD (Btrfs "bazzite", one device, single data), added 2026-12-16 (owner) with its monthly scrub.
+mounts = ["/var/storage/protected", "/var/storage/bulk-a", "/var/storage/bulk-b", "/var/home"]
