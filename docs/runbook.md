@@ -90,6 +90,29 @@ restarts at the pause and a paused film gets one quiet period before the suspend
   (an API-key session shows in `/Sessions` like a real one) and checks active, then paused
   and idle with the clock restarted at the pause (3/3 on 2026-12-05).
 
+## Punktfunk streams (2026-12-20)
+
+The sleep policy's `punktfunk` source (`src/sleep_policy.rs`, `follow_punktfunk`) runs
+`punktfunk-host ctl status --json` every 10 s, in its own task, each call capped at 3 s. Any
+active session (or `video_streaming: true`) counts as activity, so the machine stays awake for
+the whole stream and the quiet clock restarts when it ends.
+
+- **Why (owner decision 2026-12-20):** at 16:36 that day the policy suspended the machine under
+  someone playing DOOM over a managed Punktfunk session from the laptop. Punktfunk's managed
+  sessions put the client's keyboard and mouse into gamescope through its libei socket, which
+  `monolith-input` (kernel input devices) cannot see, and Punktfunk holds its logind
+  `sleep:idle` inhibitor only while the client sends no input, releasing it when input resumes
+  ("a deliberate suspend now reaches logind"). With the inhibitor released and the input
+  invisible, nothing held the clock. Sunshine and remote desktop stay informational only
+  (owner decision 2026-09-25); Sunshine's input arrives through uinput, which the input service
+  does see.
+- **Readings:** `punktfunk-host` missing (the system extension is not merged, for example on a
+  rollback image) or `punktfunk-host.service` (user) not active reads idle: nobody can
+  stream. The service active but the call failing, timing out or returning unexpected JSON
+  reads unknown, which holds the machine awake until fixed.
+- **Check:** `jq .sources.punktfunk "$XDG_RUNTIME_DIR/monolith-events/sleep-policy.json"`, or
+  `journalctl --user -u monolith-sleep-policy | grep punktfunk:`.
+
 ## qBittorrent downloads (2026-12-06)
 
 `monolith-reporters` follows qBittorrent (`src/qbittorrent.rs`): every 5 s it reads

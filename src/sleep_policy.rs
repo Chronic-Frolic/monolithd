@@ -15,7 +15,13 @@
 //! a wake; an ssh login; agent work on this machine (owner decision 2026-11-24, after a
 //! suspend at 22:52 on 2026-11-23 cut off an agent working over ssh and every Remote Control
 //! server); Jellyfin playback that is not paused (owner decision 2026-09-25: remote playback
-//! counts, like music; see `jellyfin.rs`). Logins and agent work are momentary: each restarts the clock, and the source reads
+//! counts, like music; see `jellyfin.rs`); a Punktfunk client streaming (owner decision
+//! 2026-12-20, after the policy suspended the machine at 16:36 under someone playing over a
+//! managed Punktfunk session: those sessions put the client's keyboard and mouse into
+//! gamescope through its libei socket, which the input service cannot see, and Punktfunk
+//! lifts its own sleep inhibitor while that input flows, so nothing held the clock). It reads
+//! `punktfunk-host ctl status --json`; a host that is not installed or not running reads
+//! idle, since nobody can stream. Logins and agent work are momentary: each restarts the clock, and the source reads
 //! active for `MOMENTARY_ACTIVE` afterwards so the log shows the burst. Logins are read from
 //! sshd's `Accepted` lines in the journal (agents on the laptop run one-shot ssh commands,
 //! which last about a second); agent work is a Claude Code hook on this machine touching
@@ -68,6 +74,10 @@ use tokio::time::{interval, MissedTickBehavior};
 
 /// Input within this long counts as someone using the machine right now.
 const INPUT_ACTIVE: f64 = 60.0;
+/// Punktfunk's host program, its user service, and how long one status call may take.
+const PUNKTFUNK_HOST: &str = "punktfunk-host";
+const PUNKTFUNK_UNIT: &str = "punktfunk-host.service";
+const PUNKTFUNK_LIMIT: Duration = Duration::from_secs(3);
 /// Jobs older than this are ignored, as the watchdog does, so a stuck one cannot pin the machine awake.
 const JOB_CAP: Duration = Duration::from_secs(6 * 3600);
 const SUMMARY_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -147,6 +157,7 @@ enum Source {
     Input,
     Audio,
     Jellyfin,
+    Punktfunk,
     Ssh,
     Agents,
     RemoteDesktop,
@@ -154,7 +165,7 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Source; 8] = [Source::Jobs, Source::Input, Source::Audio, Source::Jellyfin, Source::Ssh, Source::Agents, Source::RemoteDesktop, Source::Streaming];
+    const ALL: [Source; 9] = [Source::Jobs, Source::Input, Source::Audio, Source::Jellyfin, Source::Punktfunk, Source::Ssh, Source::Agents, Source::RemoteDesktop, Source::Streaming];
 
     /// Whether this source can hold the machine awake or restart the quiet clock. Remote
     /// sessions are logged for evidence but count only through the input they produce.
@@ -168,6 +179,7 @@ impl Source {
             Source::Input => "input",
             Source::Audio => "music",
             Source::Jellyfin => "jellyfin",
+            Source::Punktfunk => "punktfunk",
             Source::Ssh => "ssh",
             Source::Agents => "agents",
             Source::RemoteDesktop => "remote desktop",
@@ -381,6 +393,19 @@ fn ssh_logins(journal_json: &str, after: u64) -> Vec<(u64, String)> {
             Some((at, from.to_owned()))
         })
         .collect()
+}
+
+/// A Punktfunk client streaming, from `punktfunk-host ctl status --json`.
+fn punktfunk_reading(status_json: &str) -> Result<Reading, String> {
+    let status: Value = serde_json::from_str(status_json).map_err(|error| format!("punktfunk status: {error}"))?;
+    let data = &status["data"];
+    let sessions = data["active_sessions"].as_u64().ok_or("punktfunk status has no active_sessions")?;
+    let video = data["video_streaming"].as_bool().unwrap_or(false);
+    Ok(match (sessions, video) {
+        (0, false) => Reading::Idle,
+        (0, true) => Reading::Active("streaming".into()),
+        (n, _) => Reading::Active(format!("{n} client(s) streaming")),
+    })
 }
 
 /// A momentary source's reading from the age of its latest event, in seconds.
@@ -598,6 +623,18 @@ async fn output(program: &str, arguments: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&result.stdout).into_owned())
 }
 
+/// `output`, given up after `limit`; the child is killed then.
+async fn output_within(program: &str, arguments: &[&str], limit: Duration) -> Result<String, String> {
+    let result = tokio::time::timeout(limit, Command::new(program).args(arguments).kill_on_drop(true).output())
+        .await
+        .map_err(|_| format!("{program}: no answer within {} s", limit.as_secs()))?
+        .map_err(|error| format!("run {program}: {error}"))?;
+    if !result.status.success() {
+        return Err(format!("{program} failed: {}", String::from_utf8_lossy(&result.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&result.stdout).into_owned())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SleepConfig {
@@ -710,6 +747,40 @@ async fn follow_jellyfin(updates: mpsc::Sender<Update>) {
             Err(error) => Reading::Unknown(error),
         };
         let _ = updates.send(Update::Reading(Source::Jellyfin, reading)).await;
+    }
+}
+
+/// Punktfunk streams, in their own task like Jellyfin: a hung status call (capped anyway) must
+/// never delay the wake detection and inhibitor reads below.
+async fn follow_punktfunk(updates: mpsc::Sender<Update>) {
+    let mut tick = interval(Duration::from_secs(10));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut running = None::<bool>;
+    loop {
+        tick.tick().await;
+        let reading = match output_within(PUNKTFUNK_HOST, &["ctl", "status", "--json"], PUNKTFUNK_LIMIT).await {
+            Ok(text) => {
+                if running == Some(false) {
+                    let _ = updates.send(Update::Note("punktfunk: answering again".into())).await;
+                }
+                running = Some(true);
+                punktfunk_reading(&text).unwrap_or_else(Reading::Unknown)
+            }
+            // Not installed (its system extension is not merged) or its service is stopped:
+            // nobody can stream. Running but not answering is unknown, which holds the machine.
+            Err(error) => match output_within("systemctl", &["--user", "is-active", PUNKTFUNK_UNIT], PUNKTFUNK_LIMIT).await {
+                Ok(state) if state.trim() == "active" => Reading::Unknown(error),
+                Err(unit) if unit.contains("no answer") => Reading::Unknown(format!("{error}; {unit}")),
+                _ => {
+                    if running != Some(false) {
+                        let _ = updates.send(Update::Note(format!("punktfunk: {PUNKTFUNK_UNIT} is not running, so nobody is streaming (idle)"))).await;
+                    }
+                    running = Some(false);
+                    Reading::Idle
+                }
+            },
+        };
+        let _ = updates.send(Update::Reading(Source::Punktfunk, reading)).await;
     }
 }
 
@@ -888,6 +959,7 @@ pub async fn run(arguments: Vec<String>) -> Result<(), String> {
     let (sender, mut updates) = mpsc::channel(256);
     tokio::spawn(follow_input(sender.clone()));
     tokio::spawn(follow_jellyfin(sender.clone()));
+    tokio::spawn(follow_punktfunk(sender.clone()));
     tokio::spawn(follow_steam_refusals(sender.clone()));
     tokio::spawn(follow_polled(sender));
     // A request left by an earlier run must not keep the job block down.
@@ -1179,7 +1251,7 @@ mod tests {
     fn unknown_sources_hold_the_machine_awake() {
         let start = Instant::now();
         let policy = Policy::new(start);
-        assert!(matches!(policy.verdict(start + 3 * HOUR, 2 * HOUR).state, State::Busy(reasons) if reasons.len() == 6), "jobs, input, music, jellyfin, ssh and agents; remote sessions never hold it");
+        assert!(matches!(policy.verdict(start + 3 * HOUR, 2 * HOUR).state, State::Busy(reasons) if reasons.len() == 7), "jobs, input, music, jellyfin, punktfunk, ssh and agents; remote sessions never hold it");
     }
 
     #[test]
@@ -1219,6 +1291,29 @@ mod tests {
         policy.set(Source::Jellyfin, Reading::Idle, paused);
         let verdict = policy.verdict(paused + HOUR, 2 * HOUR);
         assert_eq!((verdict.state, verdict.restarted_by.as_str()), (State::Counting(HOUR), "jellyfin"), "a pause gets one full quiet period");
+    }
+
+    #[test]
+    fn a_punktfunk_stream_holds_the_clock_and_its_end_restarts_it() {
+        let start = Instant::now();
+        let mut policy = quiet_policy(start);
+        policy.set(Source::Punktfunk, Reading::Active("1 client(s) streaming".into()), start + 10 * S);
+        assert!(matches!(policy.verdict(start + 3 * HOUR, 2 * HOUR).state, State::Busy(_)), "a stream with no input the machine can see is not cut");
+        let ended = start + 3 * HOUR;
+        policy.set(Source::Punktfunk, Reading::Idle, ended);
+        let verdict = policy.verdict(ended + HOUR, 2 * HOUR);
+        assert_eq!((verdict.state, verdict.restarted_by.as_str()), (State::Counting(HOUR), "punktfunk"), "the end of a stream gets one full quiet period");
+    }
+
+    #[test]
+    fn reads_punktfunk_streams_from_its_status() {
+        let idle = r#"{"data":{"active_sessions":0,"audio_streaming":false,"games":[],"native_paired_clients":2,"paired_clients":0,"pin_pending":false,"session":null,"sessions":[],"stream":null,"video_streaming":false},"v":1}"#;
+        assert_eq!(punktfunk_reading(idle), Ok(Reading::Idle));
+        let streaming = r#"{"data":{"active_sessions":1,"video_streaming":true},"v":1}"#;
+        assert_eq!(punktfunk_reading(streaming), Ok(Reading::Active("1 client(s) streaming".into())));
+        assert_eq!(punktfunk_reading(r#"{"data":{"active_sessions":0,"video_streaming":true},"v":1}"#), Ok(Reading::Active("streaming".into())));
+        assert!(punktfunk_reading(r#"{"data":{},"v":1}"#).is_err(), "a status without the field is unknown, not idle");
+        assert!(punktfunk_reading("not json").is_err());
     }
 
     #[test]
